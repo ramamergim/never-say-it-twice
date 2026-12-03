@@ -1,0 +1,11 @@
+{
+  "name": "never-say-it-twice",
+  "owner": { "name": "Your name" },
+  "plugins": [
+    {
+      "name": "never-say-it-twice",
+      "source": "./solution",
+      "description": "My entry for the Never say it twice challenge."
+    }
+  ]
+}
