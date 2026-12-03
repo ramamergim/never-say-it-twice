@@ -95,11 +95,13 @@ Done with the six jobs? Go further with features of your own, and show each one 
 
 | Item | What we need |
 |---|---|
-| Repository | This repo with your plugin in `solution/`, pushed to the Proxify Hackathons GitHub organisation or your own public repo. Anyone can install your plugin from it with `/plugin install <name> --marketplace <owner>/<repo>`. |
+| Repository | This repo with your plugin in `solution/`, pushed to your own public repo. Anyone can install your plugin from it with `/plugin install <name> --marketplace <owner>/<repo>`. |
 | README | Replaces this file: what your plugin does, how to install it, and what it writes where. |
 | Demo video | Up to 3 minutes, screen recording only, on a project of your own. Show something being caught, what your plugin kept and where it went. Host it anywhere (YouTube, Vimeo, Loom) and send the link. |
 | Work log | `.worklog/`, kept by your Claude as you work. `CLAUDE.md` sets it up; you don't write it by hand. Keep the Work log section of `CLAUDE.md` as it came. |
 | Git history | Keep it as it is: don't squash, rebase or force-push. |
+
+We score your repo's main branch as it stands at the submission deadline.
 
 Run `./check` and fix every FAIL before you submit. Submit your entry in the hackathons app.
 
@@ -110,5 +112,5 @@ Run `./check` and fix every FAIL before you submit. Submit your entry in the hac
 - No client code or client data in your repo, your video or your examples.
 - Plain code: no obfuscation, and explain any network call in your README. We read every entry before we run it.
 - Your plugin may edit `CLAUDE.md`. In the final round, the person accepts every change your plugin proposes.
-- Your first commit comes after kick-off. Public templates and libraries are fine; your own earlier code isn't, unless it's a public plugin or skill you wrote that other people already use. [TO CONFIRM]
-- Deadline: Wed 9 Dec, 09:00 CET.
+- Your first commit comes after kick-off. Public templates and libraries are fine; your own earlier code isn't, unless it's a public plugin or skill you wrote that other people already use.
+- Deadline: Wed 9 Dec, 09:00 CET. Results come on Mon 14 Dec, 12:00 CET.
