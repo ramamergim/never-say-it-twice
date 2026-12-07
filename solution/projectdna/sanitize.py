@@ -41,6 +41,7 @@ _KEEP_PREFIX = [
 _WHOLE_RE = [re.compile(p) for p in _WHOLE]
 _KEEP_RE = [re.compile(p) for p in _KEEP_PREFIX]
 _TOKEN_RE = re.compile(r"[A-Za-z0-9+/_=-]{32,}")
+_GIT_SHA_RE = re.compile(r"^[0-9a-fA-F]{40}$")  # commit hashes are evidence, not secrets
 
 
 def _entropy(s):
@@ -53,6 +54,8 @@ def _entropy(s):
 
 def _high_entropy(tok):
     """A long token mixing upper, lower and digits with high entropy: likely a key."""
+    if _GIT_SHA_RE.match(tok):
+        return False
     has_u = any(c.isupper() for c in tok)
     has_l = any(c.islower() for c in tok)
     has_d = any(c.isdigit() for c in tok)

@@ -51,6 +51,13 @@ class TestRedact(unittest.TestCase):
             self.assertEqual(redact(s), s)
             self.assertFalse(contains_secret(s))
 
+    def test_git_sha_survives(self):
+        for sha in ("3f2a9c1d8e7b6a5f4e3d2c1b0a9f8e7d6c5b4a3f", "3F2A9C1D8E7B6A5F4E3D2C1B0A9F8E7D6C5B4A3F",
+                    "a1b2c3d4e5f60718293a4b5c6d7e8f9012345678"):
+            self.assertEqual(redact("fixed in commit " + sha), "fixed in commit " + sha)
+        # 41 chars with mixed case is not a SHA: still judged on entropy
+        self.assertIn(MARK, redact(HIGH))
+
     def test_idempotent(self):
         once = redact("API_KEY=" + HIGH + " " + GH)
         self.assertEqual(redact(once), once)
