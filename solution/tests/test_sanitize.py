@@ -72,3 +72,23 @@ class TestRedact(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class TestKnownValues(unittest.TestCase):
+    def test_env_file_and_environment_values(self):
+        import os, tempfile
+        from projectdna import sanitize
+        d = tempfile.mkdtemp()
+        with open(os.path.join(d, ".env"), "w") as f:
+            f.write("# comment\nDB_PASSWORD='tulip-orange-42'\nexport API_SECRET=plainword99 # trailing\n"
+                    "APP_ENV=development\nPORT=5432\n")
+        with open(os.path.join(d, ".env.example"), "w") as f:
+            f.write("DB_PASSWORD=example-only-value\n")
+        sanitize.load_known(d, environ={"MY_TOKEN": "simple-token-value", "HOME": "/home/x", "EDITOR": "vim"})
+        out = sanitize.redact("the db password is tulip-orange-42, secret plainword99, token simple-token-value "
+                              "env development port 5432 example-only-value")
+        for v in ("tulip-orange-42", "plainword99", "simple-token-value"):
+            self.assertNotIn(v, out)
+        for v in ("development", "5432", "example-only-value"):
+            self.assertIn(v, out)
+        sanitize._KNOWN.clear()

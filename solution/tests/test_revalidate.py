@@ -74,7 +74,48 @@ class TestCheck(unittest.TestCase):
             self.assertEqual(st.load_state()["rules"][rid]["status"], "retired")
             self.assertEqual(os.listdir(os.path.join(root, ".claude", "rules")), [])
 
-    def test_stale_with_rename_reason_then_revalidated(self):
+    def test_observed_rename_repairs_rule(self):
+        with TempProject() as root:
+            os.makedirs(os.path.join(root, "scripts"))
+            open(os.path.join(root, "scripts/test.sh"), "w").write("")
+            st = Store(root)
+            rid = add(st, instruction="Run tests with ./scripts/test.sh, never pytest directly",
+                      rationale="scripts/test.sh sets up the database", scope_paths=["scripts/test.sh"],
+                      evidence=[{"type": "file_exists", "path": "scripts/test.sh"}])
+            os.rename(os.path.join(root, "scripts/test.sh"), os.path.join(root, "scripts/run.sh"))
+            notes = revalidate.check(st, st.load_state(), renames={"scripts/test.sh": "scripts/run.sh"})
+            r = st.load_state()["rules"][rid]
+            self.assertEqual(r["status"], "active")
+            self.assertEqual(r["instruction"], "Run tests with ./scripts/run.sh, never pytest directly")
+            self.assertEqual(r["rationale"], "scripts/run.sh sets up the database")
+            self.assertEqual(r["evidence"], [{"type": "file_exists", "path": "scripts/run.sh"}])
+            self.assertEqual(r["scope"]["paths"], ["scripts/run.sh"])
+            self.assertIn("scripts/test.sh", r["history"][0]["before"]["instruction"])
+            self.assertIn("renamed to scripts/run.sh", r["history"][0]["reason"])
+            self.assertIn("Updated", notes[0])
+            rd = os.path.join(root, ".claude", "rules")
+            md = "".join(open(os.path.join(rd, f)).read() for f in os.listdir(rd))
+            self.assertNotIn("STALE", md)
+            self.assertNotIn("test.sh", md)
+            self.assertIn("scripts/run.sh", md)
+            self.assertIn("rule_repaired", open(st.events_path).read())
+
+    def test_directory_rename_and_basename_only_text(self):
+        with TempProject() as root:
+            os.makedirs(os.path.join(root, "tools"))
+            open(os.path.join(root, "tools/lint.sh"), "w").write("")
+            st = Store(root)
+            rid = add(st, instruction="Lint with tools/lint.sh",
+                      evidence=[{"type": "file_exists", "path": "tools/lint.sh"}])
+            os.rename(os.path.join(root, "tools"), os.path.join(root, "bin"))
+            revalidate.check(st, st.load_state(), renames={"tools": "bin"})
+            r = st.load_state()["rules"][rid]
+            self.assertEqual((r["status"], r["instruction"]), ("active", "Lint with bin/lint.sh"))
+            p = rules.repair_patch({"instruction": "Run test.sh before pushing; not latest.sh"},
+                                   {"scripts/test.sh": "scripts/check.sh"})
+            self.assertEqual(p["instruction"], "Run check.sh before pushing; not latest.sh")
+
+    def test_deleted_or_unobserved_is_stale_then_revalidated(self):
         with TempProject() as root:
             os.makedirs(os.path.join(root, "scripts"))
             open(os.path.join(root, "scripts/test.sh"), "w").write("")
@@ -82,14 +123,25 @@ class TestCheck(unittest.TestCase):
             rid = add(st, instruction="Run tests with scripts/test.sh",
                       evidence=[{"type": "file_exists", "path": "scripts/test.sh"}])
             os.rename(os.path.join(root, "scripts/test.sh"), os.path.join(root, "scripts/run.sh"))
-            notes = revalidate.check(st, st.load_state(), renames={"scripts/test.sh": "scripts/run.sh"})
+            revalidate.check(st, st.load_state())  # rename not observed: uncertain
             r = st.load_state()["rules"][rid]
             self.assertEqual(r["status"], "stale")
-            self.assertEqual(r["stale_reason"], "scripts/test.sh was renamed to scripts/run.sh")
-            self.assertIn("[STALE: scripts/test.sh was renamed to scripts/run.sh", open(os.path.join(root, "CLAUDE.md")).read())
+            self.assertEqual(r["stale_reason"], "scripts/test.sh no longer exists")
+            self.assertEqual(r["instruction"], "Run tests with scripts/test.sh")  # not rewritten
+            self.assertIn("[STALE: scripts/test.sh no longer exists", open(os.path.join(root, "CLAUDE.md")).read())
+            # an observed rename to a path that does not exist is not trusted either
+            self.assertEqual(revalidate._observed([{"type": "file_exists", "path": "scripts/test.sh"}],
+                                                  {"scripts/test.sh": "nowhere.sh"}, root), {})
             os.rename(os.path.join(root, "scripts/run.sh"), os.path.join(root, "scripts/test.sh"))
             revalidate.check(st, st.load_state())
             self.assertEqual(st.load_state()["rules"][rid]["status"], "active")
+
+    def test_git_renames(self):
+        with TempProject() as root:
+            init_git(root)
+            git(root, "mv", "f", "g")
+            self.assertEqual(revalidate.git_renames(root), {"f": "g"})
+            self.assertEqual(revalidate.git_renames(os.path.join(root, "nope")), {})
 
     def test_renames_in(self):
         with TempProject() as root:
@@ -101,7 +153,7 @@ class TestCheck(unittest.TestCase):
 
 
 class TestPostToolHook(unittest.TestCase):
-    def test_bash_rename_marks_stale_and_only_dependents(self):
+    def test_bash_rename_repairs_and_only_dependents(self):
         with TempProject() as root:
             init_git(root)
             os.makedirs(os.path.join(root, "scripts"))
@@ -116,7 +168,9 @@ class TestPostToolHook(unittest.TestCase):
             out = hook(root, "PostToolUse", {"session_id": "s", "hook_event_name": "PostToolUse", "tool_name": "Bash",
                        "tool_input": {"command": "git mv scripts/test.sh scripts/run-tests.sh"}})
             self.assertIn("renamed to scripts/run-tests.sh", out["hookSpecificOutput"]["additionalContext"])
-            self.assertEqual(st.load_state()["rules"][rid]["status"], "stale")
+            r = st.load_state()["rules"][rid]
+            self.assertEqual((r["status"], r["instruction"]), ("active", "Run tests with scripts/run-tests.sh"))
+            self.assertEqual(st.load_state()["rules"][other]["status"], "stale")  # untouched
 
     def test_tag_created_in_session_retires(self):
         with TempProject() as root:

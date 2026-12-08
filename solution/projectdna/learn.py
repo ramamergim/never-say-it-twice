@@ -12,7 +12,8 @@ from . import guards, rules
 from .sanitize import redact
 
 MODEL = os.environ.get("PROJECTDNA_MODEL", "sonnet")
-TIMEOUT = int(os.environ.get("PROJECTDNA_TIMEOUT", "25"))
+# Below the UserPromptSubmit hook timeout (60 s in hooks/hooks.json), never above 50 s.
+TIMEOUT = min(int(os.environ.get("PROJECTDNA_TIMEOUT", "25")), 50)
 
 _ATOM = {
     "type": "object",
@@ -148,13 +149,20 @@ def build_prompt(prompt, excerpt, state):
                SYSTEM, json.dumps(rules_digest(state)), excerpt, redact(prompt[:4000]))
 
 
-def call_model(text):
-    """Run `claude -p` once. Returns the parsed object, or None on any failure."""
-    env = dict(os.environ, PROJECTDNA_CHILD="1")
+def call_model(text, timeout=None):
+    """Run `claude -p` once. Returns the parsed object, or None on any failure (the caller then queues).
+
+    The child is isolated: PROJECTDNA_CHILD=1 makes our own hooks exit at once; --setting-sources ""
+    loads no user/project settings (so no plugins, hooks or permissions from them); CLAUDE_CODE_DISABLE_CLAUDE_MDS
+    stops CLAUDE.md discovery; no tools, no MCP, no skills; it runs from the temp dir, not the project.
+    Its timeout stays below the hook timeout so a slow model never kills the hook.
+    """
+    env = dict(os.environ, PROJECTDNA_CHILD="1", CLAUDE_CODE_DISABLE_CLAUDE_MDS="1")
     cmd = ["claude", "-p", "--model", MODEL, "--setting-sources", "", "--tools", "", "--strict-mcp-config",
-           "--no-session-persistence", "--output-format", "json", "--json-schema", json.dumps(SCHEMA), text]
+           "--disable-slash-commands", "--no-session-persistence", "--output-format", "json",
+           "--json-schema", json.dumps(SCHEMA), text]
     try:
-        p = subprocess.run(cmd, capture_output=True, text=True, timeout=TIMEOUT, env=env,
+        p = subprocess.run(cmd, capture_output=True, text=True, timeout=timeout or TIMEOUT, env=env,
                            stdin=subprocess.DEVNULL, cwd=os.environ.get("TMPDIR", "/tmp"))
     except (OSError, subprocess.TimeoutExpired):
         return None

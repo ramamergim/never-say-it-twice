@@ -5,6 +5,7 @@ Rules of thumb:
 - A redacted value is replaced by [REDACTED]; the name in front of it (API_KEY=) is kept so the rule still reads.
 """
 import math
+import os
 import re
 
 MARK = "[REDACTED]"
@@ -66,11 +67,55 @@ def _high_entropy(tok):
     return _entropy(tok) >= 4.2
 
 
+# Literal secret values known for this run: values of secret-named keys in the project's .env files and in
+# this process's environment. Plain passwords match no pattern, so they are redacted by value. Kept in
+# memory only, never written anywhere.
+_KNOWN = set()
+_SECRET_NAME = re.compile(r"(?i)(key|token|secret|passw|pwd|credential|auth|private|dsn|database_url|cookie|session)")
+
+
+def _consider(name, value):
+    value = (value or "").strip().strip("'\"")
+    if len(value) < 6 or value.lower() in ("true", "false", "null", "none", "changeme"):
+        return
+    if _SECRET_NAME.search(name or "") or (len(value) >= 16 and _high_entropy(value)):
+        _KNOWN.add(value)
+
+
+def load_known(root=None, environ=None):
+    """Collect known secret values from root/.env* files (not .example/.sample/.template) and the environment."""
+    for k, v in (environ if environ is not None else os.environ).items():
+        _consider(k, v)
+    if not root:
+        return
+    try:
+        names = [n for n in os.listdir(root) if n.startswith(".env")
+                 and not n.endswith((".example", ".sample", ".template", ".dist"))]
+    except OSError:
+        return
+    for n in names:
+        try:
+            with open(os.path.join(root, n), errors="replace") as f:
+                lines = f.read(200000).splitlines()
+        except OSError:
+            continue
+        for line in lines:
+            line = line.strip()
+            if line.startswith("export "):
+                line = line[7:]
+            if "=" in line and not line.startswith("#"):
+                k, v = line.split("=", 1)
+                _consider(k.strip(), v.split(" #")[0])
+
+
 def redact(text):
-    """Return text with every secret-looking value replaced by [REDACTED]."""
+    """Return text with every secret-looking or known secret value replaced by [REDACTED]."""
     if not isinstance(text, str) or not text:
         return text
     out = text
+    for v in sorted(_KNOWN, key=len, reverse=True):
+        if v in out:
+            out = out.replace(v, MARK)
     for rx in _WHOLE_RE:
         out = rx.sub(MARK, out)
     for rx in _KEEP_RE:

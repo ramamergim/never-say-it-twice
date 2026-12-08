@@ -1,7 +1,10 @@
 """Re-check expiry conditions and evidence; propagate repository changes to dependent rules.
 
 - An expiry condition that is TRUE retires the rule (and its guard).
-- Evidence that is FALSE marks the rule stale with the reason. A developer policy is never deleted for that:
+- Evidence that is FALSE because a path was renamed, and the rename was observed deterministically (an mv /
+  git mv Claude ran, or a rename staged in git), is repaired: the rule's paths are rewritten to the new
+  path, with a rule_repaired event that keeps the old text in history. Developer intent is unchanged.
+- Other FALSE evidence (deleted file, unknown cause) marks the rule stale with the reason. A developer policy is never deleted for that:
   it stays, flagged, until the developer or an expiry condition says otherwise.
 - Stale evidence that is TRUE again revalidates the rule.
 - UNKNOWN (no git, no manifest, unreadable file) changes nothing.
@@ -32,6 +35,18 @@ def check(store, state, rule_ids=None, renames=None, session=""):
                 continue
         results = [(a, conditions.evaluate(a, root)) for a in r.get("evidence") or []]
         failed = [a for a, v in results if v is False]
+        mapping = _observed(failed, renames or {}, root)
+        if mapping:
+            patch = rules.repair_patch(r, mapping)
+            if patch:
+                reason = "; ".join("%s was renamed to %s" % kv for kv in sorted(mapping.items()))
+                evs.append({"type": "rule_repaired", "rule_id": rid, "session": session,
+                            "data": {"reason": reason, "renames": mapping, "patch": patch}})
+                notes.append("Updated: \"%s\" now reads \"%s\" (%s)." % (
+                    r["instruction"], patch.get("instruction", r["instruction"]), reason))
+                r = dict(r, **{k: v for k, v in patch.items() if k in ("instruction", "evidence")})
+                results = [(a, conditions.evaluate(a, root)) for a in r.get("evidence") or []]
+                failed = [a for a, v in results if v is False]
         if failed and r["status"] == "active":
             reason = "; ".join(conditions.why_false(a, renames) for a in failed)
             evs.append({"type": "rule_marked_stale", "rule_id": rid, "session": session, "data": {"reason": reason}})
@@ -42,6 +57,42 @@ def check(store, state, rule_ids=None, renames=None, session=""):
     if evs:
         store.commit(evs)
     return notes
+
+
+def _observed(failed, renames, root):
+    """{old: new} for failed path atoms whose rename was observed and whose new path exists."""
+    out = {}
+    for a in failed:
+        p = a.get("path") if a["type"] == "file_exists" else a.get("file") if a["type"] == "json_field_matches" \
+            else None
+        new = rules._map_path(p, renames)
+        if new and os.path.exists(os.path.join(root, new)):
+            for old, nw in renames.items():
+                if p == old or p.startswith(old.rstrip("/") + "/"):
+                    out[old] = nw
+    return out
+
+
+def git_renames(root):
+    """Renames staged in git ({old: new}), e.g. after `git mv` outside a session. {} if unknown."""
+    import subprocess
+    try:
+        p = subprocess.run(["git", "-C", root, "status", "--porcelain=v1", "-z", "--untracked-files=no"],
+                           capture_output=True, text=True, timeout=5)
+    except (OSError, subprocess.TimeoutExpired):
+        return {}
+    if p.returncode != 0:
+        return {}
+    out, parts, i = {}, p.stdout.split("\0"), 0
+    while i < len(parts):
+        e = parts[i]
+        if len(e) > 3 and e[0] == "R":
+            if i + 1 < len(parts):
+                out[parts[i + 1]] = e[3:]
+            i += 2
+            continue
+        i += 1
+    return out
 
 
 # ---------------------------------------------------------------- cheap snapshot of indexed evidence keys

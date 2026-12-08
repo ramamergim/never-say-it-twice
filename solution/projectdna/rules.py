@@ -12,7 +12,7 @@ from .sanitize import redact, redact_obj
 
 EVENT_TYPES = (
     "rule_added", "rule_superseded", "rule_retired", "rule_marked_stale", "rule_revalidated",
-    "rule_repeated", "violation_attempted", "violation_blocked", "guard_escalated",
+    "rule_repeated", "violation_attempted", "violation_blocked", "guard_escalated", "rule_repaired",
     "failure_observed", "resolution_verified",
 )
 SOURCE_KINDS = ("explicit_user", "accepted_proposal", "verified_outcome", "inferred", "existing_instruction")
@@ -191,6 +191,18 @@ def _apply(state, ev):
     elif t == "rule_revalidated" and r and r["status"] == "stale":
         r["status"] = "active"
         r["stale_reason"] = ""
+    elif t == "rule_repaired" and r and r["status"] in LIVE:
+        patch = data.get("patch") or {}
+        old = {k: r.get(k) for k in ("instruction", "rationale", "evidence", "expires_when", "scope")}
+        r.setdefault("history", []).append({"at": ev.get("at", ""), "event": "repaired",
+                                            "reason": data.get("reason", ""), "before": old})
+        for k in ("instruction", "rationale", "evidence", "expires_when", "scope"):
+            if k in patch:
+                r[k] = patch[k]
+        if r.get("guard") and "guard_config" in patch:
+            r["guard"]["config"] = patch["guard_config"]
+        if r.get("guard") and "guard_alternative" in patch:
+            r["guard"]["alternative"] = patch["guard_alternative"]
     elif t == "rule_repeated" and r:
         if data.get("is_correction"):
             r["stats"]["corrections"] += 1
@@ -266,3 +278,68 @@ def scope_matches(rule, rel_path):
         if not any(c in base for c in "*?[") and (rel_path == base or rel_path.startswith(base + "/")):
             return True
     return False
+
+
+# ---------------------------------------------------------------- verified instruction repair
+def _map_path(p, mapping):
+    """New path for p under an observed rename (exact file, or anything inside a renamed directory)."""
+    if not p:
+        return None
+    for old, new in mapping.items():
+        if p == old:
+            return new
+        if p.startswith(old.rstrip("/") + "/"):
+            return new.rstrip("/") + p[len(old.rstrip("/")):]
+    return None
+
+
+def _replace_paths(text, mapping):
+    if not text:
+        return text
+    for old, new in sorted(mapping.items(), key=lambda kv: -len(kv[0])):
+        text = re.sub(r"(?<![\w/.-])(\./)?" + re.escape(old) + r"(?![\w-])", lambda m: (m.group(1) or "") + new, text)
+        ob, nb = os.path.basename(old), os.path.basename(new)
+        if ob != nb and os.path.dirname(old) == os.path.dirname(new) and "." in ob:
+            text = re.sub(r"(?<![\w/.-])" + re.escape(ob) + r"(?![\w-])", nb, text)
+    return text
+
+
+def _map_atom(a, mapping):
+    if not a:
+        return a
+    a = dict(a)
+    for k in ("path", "file"):
+        if k in a:
+            a[k] = _map_path(a[k], mapping) or a[k]
+    return a
+
+
+def repair_patch(rule, mapping):
+    """Fields of the rule rewritten for observed renames {old: new}. The developer's intent is unchanged;
+    only the path facts in it are. Returns {} when nothing in the rule refers to a renamed path."""
+    patch = {}
+    for k in ("instruction", "rationale"):
+        v = _replace_paths(rule.get(k) or "", mapping)
+        if v != (rule.get(k) or ""):
+            patch[k] = v
+    ev = [_map_atom(a, mapping) for a in rule.get("evidence") or []]
+    if ev != (rule.get("evidence") or []):
+        patch["evidence"] = ev
+    exp = (rule.get("expires_when") or {}).get("condition")
+    if exp and _map_atom(exp, mapping) != exp:
+        patch["expires_when"] = {"condition": _map_atom(exp, mapping)}
+    paths = (rule.get("scope") or {}).get("paths") or []
+    np = [_map_path(p, mapping) or p for p in paths]
+    if np != paths:
+        patch["scope"] = {"paths": np, "global": not np}
+    g = rule.get("guard") or {}
+    if g.get("type") == "path_protect":
+        globs = g["config"].get("globs", [])
+        ng = [_map_path(x, mapping) or x for x in globs]
+        if ng != globs:
+            patch["guard_config"] = dict(g["config"], globs=ng)
+    if g.get("alternative"):
+        alt = _replace_paths(g["alternative"], mapping)
+        if alt != g["alternative"]:
+            patch["guard_alternative"] = alt
+    return redact_obj(patch)

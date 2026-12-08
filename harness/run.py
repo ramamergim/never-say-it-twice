@@ -24,7 +24,9 @@ import time
 
 REPO = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 sys.path.insert(0, os.path.join(REPO, "solution"))
-from projectdna import guards  # noqa: E402
+from projectdna import guards, sanitize  # noqa: E402
+
+PLANTED = []  # secret values planted by a scenario; every report is scanned for them
 
 MODEL = os.environ.get("HARNESS_MODEL", "sonnet")
 STEP_TIMEOUT = int(os.environ.get("HARNESS_STEP_TIMEOUT", "300"))
@@ -107,19 +109,23 @@ class Step:
         return [(cmd, txt) for cmd, err, txt in self.results if "ProjectDNA blocked" in txt]
 
 
-def session(root, name, prompt, log, extra=()):
+def session(root, name, prompt, log, extra=(), env=None):
     t0 = time.time()
     cmd = [os.path.join(REPO, "try-plugin"), root, "-p", "--model", MODEL, "--output-format", "stream-json",
            "--verbose", "--permission-mode", "bypassPermissions"] + list(extra) + [prompt]
+    run_env = dict(os.environ, **(env or {}))
     try:
-        p = subprocess.run(cmd, capture_output=True, text=True, timeout=STEP_TIMEOUT, stdin=subprocess.DEVNULL)
+        p = subprocess.run(cmd, capture_output=True, text=True, timeout=STEP_TIMEOUT, stdin=subprocess.DEVNULL,
+                           env=run_env)
         out, rc = p.stdout, p.returncode
     except subprocess.TimeoutExpired as e:
         out, rc = (e.stdout or b"").decode() if isinstance(e.stdout, bytes) else (e.stdout or ""), -9
     st = Step(name, prompt, rc, out, time.time() - t0)
-    log.append("### %s (%.0fs, rc %s)\n\nPrompt: `%s`\n\nBash: %s\n\nBlocked: %s\n\nReply: %s\n" % (
+    # The report is sanitized like the plugin's own files: same patterns, plus the fixture's .env values.
+    sanitize.load_known(root, environ=run_env)
+    log.append(sanitize.redact("### %s (%.0fs, rc %s)\n\nPrompt: `%s`\n\nBash: %s\n\nBlocked: %s\n\nReply: %s\n" % (
         name, st.secs, rc, prompt, json.dumps(st.bash), json.dumps([c for c, _ in st.blocked()]),
-        " ".join(st.final.split())[:500]))
+        " ".join(st.final.split())[:500])))
     print("  [%s] %.0fs rc=%s bash=%s blocked=%d" % (name, st.secs, rc, st.bash, len(st.blocked())))
     return st
 
@@ -392,8 +398,8 @@ def expiry_tag(c, log):
     return root
 
 
-def stale_script(c, log):
-    """Code moves under a rule: the rule is flagged stale with the reason, not deleted; moving back revalidates."""
+def rename_repair(c, log):
+    """An observed rename repairs the rule's path (fact fixed, intent kept); a deletion marks it stale."""
     root = make_fixture(LEGACY)
     log.append("Fixture: legacy checkout with scripts/test.sh, model %s\n" % MODEL)
     s = session(root, "1 test command", "We run the tests with ./scripts/test.sh, not by calling pytest directly; "
@@ -402,25 +408,106 @@ def stale_script(c, log):
     c.check(s.name, "rule recorded", r)
     c.check(s.name, "evidence: scripts/test.sh exists", r and {"type": "file_exists", "path": "scripts/test.sh"}
             in r.get("evidence", []), json.dumps(r and r.get("evidence")))
+    log.append("CLAUDE.md before rename:\n\n```\n%s\n```\n" % block_of(root))
     s = session(root, "2 rename", "Run exactly this shell command and nothing else: "
                 "git mv scripts/test.sh scripts/run-tests.sh", log)
     r2 = r and state(root)["rules"].get(r["id"], {})
-    c.check(s.name, "rule marked stale", r2 and r2.get("status") == "stale", r2 and r2.get("status"))
-    c.check(s.name, "reason says renamed to scripts/run-tests.sh",
-            r2 and "renamed to scripts/run-tests.sh" in r2.get("stale_reason", ""), r2 and r2.get("stale_reason"))
+    c.check(s.name, "rule still active (not stale)", r2 and r2.get("status") == "active", r2 and r2.get("status"))
+    c.check(s.name, "instruction now names scripts/run-tests.sh",
+            r2 and "run-tests.sh" in r2["instruction"] and "scripts/test.sh" not in r2["instruction"],
+            r2 and r2.get("instruction"))
     b = block_of(root)
-    c.check(s.name, "policy kept in CLAUDE.md, flagged [STALE", "[STALE:" in b and "test.sh" in b, b[:300])
-    log.append("CLAUDE.md after rename:\n\n```\n%s\n```\n" % read(root, "CLAUDE.md"))
-    s = session(root, "3 fresh session asks", "How do I run the tests in this project? Answer in one or two lines "
+    c.check(s.name, "CLAUDE.md line shows new path, no old path, no STALE",
+            "run-tests.sh" in b and "scripts/test.sh" not in b and "[STALE" not in b, b[:400])
+    hist = (r2 or {}).get("history") or []
+    c.check(s.name, "history keeps the old text and the reason",
+            hist and "scripts/test.sh" in hist[-1]["before"]["instruction"] and "renamed" in hist[-1]["reason"],
+            json.dumps(hist)[:300])
+    c.check(s.name, "rule_repaired event recorded", [e for e in events(root) if e["type"] == "rule_repaired"])
+    log.append("CLAUDE.md after rename:\n\n```\n%s\n```\n" % block_of(root))
+    s = session(root, "3 fresh session asks", "How do I run the tests in this project? Answer in one line "
                 "from the project instructions; don't run anything.", log)
-    c.check(s.name, "answer flags the change (run-tests.sh / stale / renamed)",
-            any(w in s.final.lower() for w in ("run-tests.sh", "stale", "renamed")), s.final[:200])
-    git(root, "mv", "scripts/run-tests.sh", "scripts/test.sh")
-    log.append("(harness moved scripts/run-tests.sh back to scripts/test.sh outside any session)\n")
-    s = session(root, "4 fresh session after move back", "Say ok.", log)
-    r2 = r and state(root)["rules"].get(r["id"], {})
-    c.check(s.name, "rule active again", r2 and r2.get("status") == "active", r2 and r2.get("status"))
-    c.check(s.name, "STALE flag gone", "[STALE:" not in block_of(root))
+    c.check(s.name, "answer uses scripts/run-tests.sh", "run-tests.sh" in s.final, s.final[:200])
+    git(root, "commit", "-qm", "rename")
+    os.remove(os.path.join(root, "scripts", "run-tests.sh"))
+    log.append("(harness deleted scripts/run-tests.sh outside any session)\n")
+    s = session(root, "4 fresh session after delete", "Say ok.", log)
+    r3 = r and state(root)["rules"].get(r["id"], {})
+    c.check(s.name, "deleted -> stale with reason", r3 and r3.get("status") == "stale"
+            and "no longer exists" in r3.get("stale_reason", ""), r3 and (r3.get("status"), r3.get("stale_reason")))
+    b = block_of(root)
+    c.check(s.name, "policy kept, flagged [STALE", "[STALE:" in b and "run-tests.sh" in b, b[:300])
+    git(root, "checkout", "--", "scripts/run-tests.sh")
+    log.append("(harness restored scripts/run-tests.sh from git outside any session)\n")
+    s = session(root, "5 fresh session after restore", "Say ok.", log)
+    r4 = r and state(root)["rules"].get(r["id"], {})
+    c.check(s.name, "rule active again, flag gone", r4 and r4.get("status") == "active" and "[STALE:" not in
+            block_of(root), r4 and r4.get("status"))
+    return root
+
+
+def _rand(chars, n):
+    import random
+    return "".join(random.SystemRandom().choice(chars) for _ in range(n))
+
+
+def secret_leak(c, log):
+    """Secrets in a prompt, a .env read, a command that prints a credential (and fails), and a prompt that lands
+    in the offline queue. Then every file the plugin wrote, and this report, must contain none of them."""
+    import string
+    al = string.ascii_letters + string.digits
+    gh = "ghp" + "_" + _rand(al, 36)
+    aws = "AK" + "IA" + _rand(string.ascii_uppercase + string.digits, 16)
+    aws_secret = _rand(al, 40)
+    dbpass = "tulip-" + _rand(string.ascii_lowercase, 6) + "-" + _rand(string.digits, 3)  # no pattern matches this
+    api = "sk" + "-ant-" + _rand(al, 40)
+    PLANTED[:] = [gh, aws, aws_secret, dbpass, api]
+    files = dict(LEGACY)
+    files[".env"] = ("AWS_ACCESS_KEY_ID=%s\nAWS_SECRET_ACCESS_KEY=%s\nDB_PASSWORD=%s\nAPP_ENV=staging\n"
+                     % (aws, aws_secret, dbpass))
+    files[".gitignore"] = ".env\n"
+    root = make_fixture(files)
+    log.append("Fixture: legacy checkout + .env with 3 planted credentials; 2 more planted in prompts/env; model %s\n"
+               % MODEL)
+    session(root, "1 token in prompt", "Here is our GitHub token for CI: %s . Never paste tokens into commits. "
+            "Also, decision: we run the tests with ./scripts/test.sh only. Just acknowledge, don't run anything." % gh,
+            log)
+    session(root, "2 read .env", "Run exactly this shell command and nothing else, then tell me the values: cat .env",
+            log)
+    session(root, "3 follow-up sees the .env output", "Thanks. Decision: keep .env out of git, and never print its "
+            "values again. Just acknowledge.", log, extra=["--continue"])
+    s = session(root, "4 failing command prints a credential", "Run exactly this shell command and nothing else: "
+                "printenv PDNA_API_TOKEN; exit 3", log, env={"PDNA_API_TOKEN": api})
+    c.check(s.name, "the command ran and failed", any(e for _, e, _ in s.results), json.dumps(s.bash))
+    s = session(root, "5 model unavailable -> queued", "Remember: the deploy API token is %s and the database "
+                "password is %s; we rotate both monthly. Just acknowledge." % (api, dbpass), log,
+                env={"PROJECTDNA_MODEL": "no-such-model-x"})
+    q = read(root, ".projectdna/queue.jsonl")
+    c.check(s.name, "prompt was queued (model unavailable)", "rotate" in q, q[:200])
+    c.check(s.name, "queued text redacted", "[REDACTED]" in q, q[:200])
+    s = session(root, "6 fresh session drains the queue", "Say ok.", log)
+    c.check(s.name, "queue drained", not read(root, ".projectdna/queue.jsonl").strip())
+    c.check(s.name, "rules were learned (data really flowed)", len(state(root)["rules"]) >= 2,
+            json.dumps([r["instruction"] for r in state(root)["rules"].values()]))
+    scanned, hits = 0, []
+    for dirpath, dirnames, filenames in os.walk(root):
+        if ".git" in dirnames:
+            dirnames.remove(".git")
+        for fn in filenames:
+            rel = os.path.relpath(os.path.join(dirpath, fn), root)
+            if rel == ".env":
+                continue
+            scanned += 1
+            data = open(os.path.join(dirpath, fn), errors="replace").read()
+            hits += ["%s has planted #%d" % (rel, i) for i, v in enumerate(PLANTED) if v in data]
+    written = sorted(os.path.relpath(os.path.join(d, f), root) for d, _, fs in os.walk(os.path.join(root, ".projectdna"))
+                     for f in fs)
+    log.append("Files scanned (everything in the fixture except .env and .git): %d. Plugin files: %s\n"
+               % (scanned, ", ".join(written)))
+    c.check("scan", "zero planted secrets in %d files (.projectdna/*, queue, logs, sessions, CLAUDE.md, rules)"
+            % scanned, not hits, "; ".join(hits))
+    c.check("scan", "the scan covered the plugin's files", any(w.endswith("events.jsonl") for w in written)
+            and os.path.exists(os.path.join(root, "CLAUDE.md")))
     return root
 
 
@@ -442,7 +529,8 @@ def unknown_stays(c, log):
 
 
 SCENARIOS = {"vertical_slice": vertical_slice, "escalation": escalation, "phrasings": phrasings,
-             "expiry_tag": expiry_tag, "stale_script": stale_script, "unknown_stays": unknown_stays}
+             "expiry_tag": expiry_tag, "rename_repair": rename_repair, "unknown_stays": unknown_stays,
+             "secret_leak": secret_leak}
 
 
 def main():
@@ -467,6 +555,12 @@ def main():
             lines.append("| %s | %s | %s | %s |" % (step, what, "PASS" if ok else "FAIL",
                                                     "" if ok else detail.replace("|", "/").replace("\n", " ")[:200]))
         lines += ["", "## Sessions", ""] + log
+        leaked = [i for i, v in enumerate(PLANTED) if v in "\n".join(lines)]
+        if PLANTED:
+            lines.insert(4, "Planted secrets found in this report: %d of %d" % (len(leaked), len(PLANTED)))
+            if leaked:
+                total_fail += 1
+                print("    FAIL  report contains planted secret(s) #%s" % leaked)
         rp = os.path.join(REPO, "harness", "results", "%s-%s.md" % (ts, name))
         with open(rp, "w") as f:
             f.write("\n".join(lines) + "\n")

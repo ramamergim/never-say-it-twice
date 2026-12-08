@@ -9,14 +9,16 @@ import os
 import re
 import subprocess
 import sys
+import time
 import traceback
 
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
 from projectdna import conditions, guards, learn, project, revalidate, rules  # noqa: E402
-from projectdna.sanitize import redact  # noqa: E402
+from projectdna.sanitize import load_known, redact  # noqa: E402
 from projectdna.store import Store  # noqa: E402
 
+DRAIN_BUDGET = 90  # seconds of the 120 s SessionStart hook timeout spent draining the queue
 EDIT_TOOLS = ("Edit", "Write", "MultiEdit", "NotebookEdit")
 _PATHISH = re.compile(r"[\w.@~-]*/[\w./@-]*|[\w-]+\.[A-Za-z0-9]{1,6}\b")
 
@@ -206,16 +208,23 @@ def on_pre_tool(data, store):
 def on_session_start(data, store):
     notes = []
     items = store.queue_take() if os.path.exists(store.queue_path) else []
+    t0 = time.time()
     for it in items:
+        left = DRAIN_BUDGET - (time.time() - t0)
+        if left < 5:  # out of time: keep the rest queued for the next session start
+            store.queue_add(it)
+            continue
         state = store.load_state()
-        result = learn.call_model(learn.build_prompt(it.get("prompt", ""), it.get("excerpt", ""), state))
+        result = learn.call_model(learn.build_prompt(it.get("prompt", ""), it.get("excerpt", ""), state),
+                                  timeout=min(learn.TIMEOUT, left))
         if result is None:
             store.queue_add(it)
             continue
         notes += learn.apply(store, state, result, session=it.get("session", ""), author=git_author(store.root),
                              at=it.get("at"), said=it.get("prompt", "") + "\n" + it.get("excerpt", ""))
     if os.path.exists(store.state_path):
-        notes += revalidate.check(store, store.load_state(), session=data.get("session_id") or "")
+        notes += revalidate.check(store, store.load_state(), renames=revalidate.git_renames(store.root),
+                                  session=data.get("session_id") or "")
         store.commit([])  # re-project and heal
         write_snapshot(store, store.load_state())
     if notes:
@@ -255,13 +264,14 @@ def on_post_tool(data, store):
         new = revalidate.snapshot(store.root, deps)
         keys = revalidate.changed_keys(old, new) if old is not None else list(deps)
         save_cache(snapshot_path(store), new)
-        renames = revalidate.renames_in(ti.get("command") or "", store.root)
+        renames = revalidate.git_renames(store.root)
+        renames.update(revalidate.renames_in(ti.get("command") or "", store.root))
         keys += ["file:" + k for k in renames]
     ids = rules.dependents(state, keys)
     if not ids:
         return
     notes = revalidate.check(store, state, rule_ids=ids, renames=renames, session=data.get("session_id") or "")
-    if tool in EDIT_TOOLS:
+    if tool in EDIT_TOOLS or notes:
         write_snapshot(store, store.load_state())
     if notes:
         emit(data.get("hook_event_name") or "PostToolUse", "ProjectDNA: this change affected project rules:\n"
@@ -285,6 +295,7 @@ def main():
         return
     store = Store(project_root(data))
     try:
+        load_known(store.root)
         handler(data, store)
     except Exception as e:  # never break the session; log a sanitized trace
         try:
