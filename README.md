@@ -73,7 +73,9 @@ claude -p --model sonnet --setting-sources "" --tools "" --strict-mcp-config --d
 
 - **What it sends:** your sanitized prompt, a sanitized excerpt of Claude's last reply (its last 1200 characters), and a
   short digest of the current rules (ids and instructions), so it can tell a new rule from a duplicate or a change.
-- **Isolation:** it runs from the temp dir with `PROJECTDNA_CHILD=1` (our hooks exit at once, so there is no
+- **Isolation:** it runs from the temp dir, with the parent session's `CLAUDE*` variables (session id,
+  messaging socket, plugin paths, effort) removed, so the child isn't linked to your session. It sets
+  `PROJECTDNA_CHILD=1` (our hooks exit at once, so there is no
   recursion) and `CLAUDE_CODE_DISABLE_CLAUDE_MDS=1`. It loads no settings, plugins, tools, MCP servers, skills or
   CLAUDE.md files; a canary test confirmed this.
 - **Time limit:** it has its own timeout (25 s, never above 50 s), below the 60 s hook timeout. If it fails or times

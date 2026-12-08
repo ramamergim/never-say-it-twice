@@ -58,6 +58,22 @@ class TestChildCall(unittest.TestCase):
         self.assertEqual(args[args.index("--tools") + 1], "")
         self.assertNotIn(os.path.realpath(root), [os.path.realpath(a) for a in args[-1:]])  # cwd is not the project
 
+    def test_child_env_drops_parent_session_vars(self):
+        from projectdna import learn
+        old = dict(os.environ)
+        try:
+            os.environ.update(CLAUDE_CODE_SESSION_ID="x", CLAUDE_CODE_MESSAGING_TOKEN="y", CLAUDE_EFFORT="low",
+                              CLAUDECODE="1", CLAUDE_PLUGIN_ROOT="/p", CLAUDE_CONFIG_DIR="/c", ANTHROPIC_API_KEY="k")
+            env = learn.child_env()
+        finally:
+            os.environ.clear()
+            os.environ.update(old)
+        for k in ("CLAUDE_CODE_SESSION_ID", "CLAUDE_CODE_MESSAGING_TOKEN", "CLAUDE_EFFORT", "CLAUDECODE",
+                  "CLAUDE_PLUGIN_ROOT"):
+            self.assertNotIn(k, env)
+        self.assertEqual((env["CLAUDE_CONFIG_DIR"], env["ANTHROPIC_API_KEY"]), ("/c", "k"))
+        self.assertEqual((env["PROJECTDNA_CHILD"], env["CLAUDE_CODE_DISABLE_CLAUDE_MDS"]), ("1", "1"))
+
     def test_drain_respects_budget(self):
         d = fake_claude("sleep 30\n")
         with TempProject() as root:

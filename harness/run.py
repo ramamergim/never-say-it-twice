@@ -745,7 +745,7 @@ def main():
             if leaked:
                 total_fail += 1
                 print("    FAIL  report contains planted secret(s) #%s" % leaked)
-        rp = os.path.join(REPO, "harness", "results", "%s-%s.md" % (ts, name))
+        rp = os.path.join(REPO, "harness", "results", "%s-%s-%d.md" % (ts, name, os.getpid()))
         with open(rp, "w") as f:
             f.write("\n".join(lines) + "\n")
         print("  -> %d/%d passed. Report: harness/results/%s" % (len(c.rows) - fails, len(c.rows), os.path.basename(rp)))

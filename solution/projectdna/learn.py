@@ -152,6 +152,21 @@ def build_prompt(prompt, excerpt, state):
                SYSTEM, json.dumps(rules_digest(state)), excerpt, redact(prompt[:4000]))
 
 
+# Kept for the child: how to reach the model (auth, provider, config dir). Every other CLAUDE* variable belongs to
+# the parent session (its id, messaging socket, bridge, plugin paths, effort) and is dropped, so the child is a
+# fresh, unlinked process that behaves the same inside a session as outside one.
+_KEEP_ENV = ("CLAUDE_CONFIG_DIR", "CLAUDE_CODE_USE_BEDROCK", "CLAUDE_CODE_USE_VERTEX", "CLAUDE_CODE_USE_FOUNDRY",
+             "CLAUDE_CODE_OAUTH_TOKEN", "CLAUDE_CODE_SKIP_BEDROCK_AUTH", "CLAUDE_CODE_SKIP_VERTEX_AUTH",
+             "CLAUDE_CODE_API_KEY_HELPER_TTL_MS", "CLAUDE_CODE_MAX_OUTPUT_TOKENS")
+
+
+def child_env():
+    env = {k: v for k, v in os.environ.items() if not k.startswith("CLAUDE") or k in _KEEP_ENV}
+    env.pop("ENABLE_IDE_INTEGRATION", None)
+    env.update(PROJECTDNA_CHILD="1", CLAUDE_CODE_DISABLE_CLAUDE_MDS="1")
+    return env
+
+
 def call_model(text, timeout=None):
     """Run `claude -p` once. Returns the parsed object, or None on any failure (the caller then queues).
 
@@ -160,7 +175,7 @@ def call_model(text, timeout=None):
     stops CLAUDE.md discovery; no tools, no MCP, no skills; it runs from the temp dir, not the project.
     Its timeout stays below the hook timeout so a slow model never kills the hook.
     """
-    env = dict(os.environ, PROJECTDNA_CHILD="1", CLAUDE_CODE_DISABLE_CLAUDE_MDS="1")
+    env = child_env()
     cmd = ["claude", "-p", "--model", MODEL, "--setting-sources", "", "--tools", "", "--strict-mcp-config",
            "--disable-slash-commands", "--no-session-persistence", "--output-format", "json",
            "--json-schema", json.dumps(SCHEMA), text]
