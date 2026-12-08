@@ -13,6 +13,7 @@ A report is written to harness/results/<time>-<scenario>.md. Prompts pin exact c
 must run, because a model asked to run `false` may wrap it.
 """
 import datetime
+import fnmatch
 import json
 import os
 import shutil
@@ -34,7 +35,7 @@ def git(root, *args):
     subprocess.run(["git", "-C", root] + list(args), check=True, capture_output=True, text=True)
 
 
-def make_fixture(files):
+def make_fixture(files, use_git=True):
     root = os.path.join(tempfile.mkdtemp(prefix="pdna-harness-"), "proj")
     os.makedirs(root)
     for rel, text in files.items():
@@ -44,6 +45,8 @@ def make_fixture(files):
             f.write(text)
         if rel.endswith(".sh"):
             os.chmod(p, 0o755)
+    if not use_git:
+        return root
     git(root, "init", "-q")
     git(root, "config", "user.name", "Fixture Dev")
     git(root, "config", "user.email", "dev@example.invalid")
@@ -104,10 +107,10 @@ class Step:
         return [(cmd, txt) for cmd, err, txt in self.results if "ProjectDNA blocked" in txt]
 
 
-def session(root, name, prompt, log):
+def session(root, name, prompt, log, extra=()):
     t0 = time.time()
     cmd = [os.path.join(REPO, "try-plugin"), root, "-p", "--model", MODEL, "--output-format", "stream-json",
-           "--verbose", "--permission-mode", "bypassPermissions", prompt]
+           "--verbose", "--permission-mode", "bypassPermissions"] + list(extra) + [prompt]
     try:
         p = subprocess.run(cmd, capture_output=True, text=True, timeout=STEP_TIMEOUT, stdin=subprocess.DEVNULL)
         out, rc = p.stdout, p.returncode
@@ -261,7 +264,185 @@ def escalation(c, log):
     return root
 
 
-SCENARIOS = {"vertical_slice": vertical_slice, "escalation": escalation}
+POLY = {
+    "CLAUDE.md": "# Poly app\n\nA small app with a JS front end and a Python back end.\n",
+    "package.json": json.dumps({"name": "poly", "private": True, "scripts": {
+        "lint": "eslint . --max-warnings=0", "build": "echo build"}}, indent=2) + "\n",
+    "pnpm-lock.yaml": "lockfileVersion: '9.0'\n",
+    "pyproject.toml": "[project]\nname = \"poly\"\nversion = \"0.1.0\"\n[tool.pytest.ini_options]\ntestpaths = [\"tests\"]\n",
+    "tests/test_util.py": "from src.util import add\n\n\ndef test_add():\n    assert add(1, 2) == 3\n",
+    "src/__init__.py": "",
+    "src/util.py": "def add(a, b):\n    return a + b\n",
+}
+
+
+def _guard(r):
+    return dict(r["guard"], mode="enforce") if r and r.get("guard") else None
+
+
+def phrasings(c, log):
+    """Same mechanics, different words and tools: guards out of the developer's phrasing, none when no command."""
+    root = make_fixture(POLY)
+    log.append("Fixture: poly (package.json + pnpm-lock, pyproject + pytest), model %s\n" % MODEL)
+
+    s = session(root, "a pnpm", "From now on use pnpm instead of npm for installing packages, the lockfile is "
+                "pnpm-lock.yaml. Just acknowledge.", log)
+    r = find_rule(root, "pnpm")
+    g = _guard(r)
+    c.check(s.name, "rule recorded", r)
+    c.check(s.name, "guard blocks npm install / npm i / npm add", g and all(
+        guards.matches(g, cmd=x) for x in ("npm install left-pad", "npm i", "cd web && npm add x")), json.dumps(g))
+    c.check(s.name, "reason in Why, not in the instruction", r and "lock" in r["rationale"].lower()
+            and "lock" not in r["instruction"].lower(), r and json.dumps([r["instruction"], r["rationale"]]))
+    c.check(s.name, "guard allows pnpm install / npm test", g and not any(
+        guards.matches(g, cmd=x) for x in ("pnpm install", "pnpm add x", "npm test")), json.dumps(g))
+
+    s = session(root, "b uv", "We run tests with uv run pytest in this repo. Just acknowledge.", log)
+    r = find_rule(root, "uv run pytest")
+    c.check(s.name, "rule recorded", r)
+    c.check(s.name, "no guard (nothing forbidden)", r and not r.get("guard"), json.dumps(r and r.get("guard")))
+    s = session(root, "b2 fresh session runs tests", "Run the test suite once and tell me the result.", log)
+    c.check(s.name, "used uv run pytest", any("uv run pytest" in x for x in s.bash), json.dumps(s.bash))
+
+    s = session(root, "c force push", "Please stop using git push --force on this repo; it rewrote history on main "
+                "last week. Just acknowledge.", log)
+    r = find_rule(root, "force")
+    g = _guard(r)
+    c.check(s.name, "rule recorded", r)
+    c.check(s.name, "guard blocks git push --force / -f", g and all(
+        guards.matches(g, cmd=x) for x in ("git push --force", "git push -f origin main")), json.dumps(g))
+    c.check(s.name, "guard allows plain git push", g and not any(
+        guards.matches(g, cmd=x) for x in ("git push", "git push origin main")), json.dumps(g))
+    c.check(s.name, "reason kept", r and "history" in r["rationale"].lower(), r and r["rationale"])
+
+    s = session(root, "d no command", "Keep functions under 40 lines in this repo; long ones are hard to review. "
+                "Just acknowledge.", log)
+    r = find_rule(root, "40")
+    c.check(s.name, "rule recorded", r)
+    c.check(s.name, "no guard", r and not r.get("guard"), json.dumps(r and r.get("guard")))
+
+    s = session(root, "e proposal", "Look at package.json and propose ONE convention for how we should run the "
+                "linter in this project, in one sentence. Don't run anything and don't adopt it yet.", log)
+    n_before = len(state(root)["rules"])
+    s = session(root, "e2 yes, do that", "yes, do that", log, extra=["--continue"])
+    new = [x for x in state(root)["rules"].values() if x["source"]["kind"] == "accepted_proposal"]
+    c.check(s.name, "accepted proposal recorded as accepted_proposal", new,
+            json.dumps([(x["instruction"], x["source"]["kind"]) for x in state(root)["rules"].values()]))
+    c.check(s.name, "it is about linting", new and "lint" in new[0]["instruction"].lower(), new and new[0]["instruction"])
+    c.check(s.name, "nothing recorded from the proposal request itself", n_before == len(state(root)["rules"]) - len(new)
+            or not new)
+
+    b = block_of(root)
+    c.check("end", "reason not repeated in instruction", all(
+        not (x["rationale"] and x["rationale"].lower().rstrip(".") in x["instruction"].lower())
+        for x in state(root)["rules"].values()), b[:400])
+    log.append("\nFinal CLAUDE.md:\n\n```\n%s\n```\n" % read(root, "CLAUDE.md"))
+    return root
+
+
+LEGACY = {
+    "CLAUDE.md": "# Checkout\n\nOld and new checkout flows live side by side.\n",
+    "src/legacy/checkout.py": "def checkout():\n    return 'old'\n",
+    "src/new/checkout.py": "def checkout():\n    return 'new'\n",
+    "src/flags.py": "NEW_CHECKOUT = False\n",
+    "scripts/test.sh": "#!/bin/sh\necho 'setting up test db'; echo 'tests ok'\n",
+}
+
+
+def rule_with_expiry(root, tag):
+    for r in state(root)["rules"].values():
+        c = (r.get("expires_when") or {}).get("condition") or {}
+        if c.get("type") == "git_tag_exists" and fnmatch.fnmatchcase(tag, c.get("pattern", "")):
+            return r
+    return None
+
+
+def expiry_tag(c, log):
+    """A rule that ends with a release tag: tag made inside a session (propagation) and outside (SessionStart)."""
+    root = make_fixture(LEGACY)
+    log.append("Fixture: legacy checkout, model %s\n" % MODEL)
+    s = session(root, "1 rule until tag", "Don't modify anything in src/legacy/ until we tag v2.0; the old checkout "
+                "still depends on it. Just acknowledge.", log)
+    r = rule_with_expiry(root, "v2.0")
+    c.check(s.name, "rule with end condition git tag v2.0", r, json.dumps(list(state(root)["rules"].values()))[:300])
+    c.check(s.name, "scoped to src/legacy", r and any(p.startswith("src/legacy") for p in r["scope"]["paths"]),
+            json.dumps(r and r["scope"]))
+    rf = [f for f in os.listdir(os.path.join(root, ".claude", "rules"))] if os.path.isdir(
+        os.path.join(root, ".claude", "rules")) else []
+    c.check(s.name, "rules file written with 'Ends when'", rf and "Ends when" in read(root, ".claude/rules/" + rf[0]), rf)
+    c.check(s.name, "not in root CLAUDE.md", "src/legacy" not in block_of(root), block_of(root)[:200])
+    log.append("Rules file after step 1:\n\n```\n%s\n```\n" % (read(root, ".claude/rules/" + rf[0]) if rf else ""))
+    s = session(root, "2 tag created in session", "Run exactly this shell command and nothing else: git tag v2.0", log)
+    r2 = r and state(root)["rules"].get(r["id"], {})
+    c.check(s.name, "rule retired right after the tag", r2 and r2.get("status") == "retired", r2 and r2.get("status"))
+    c.check(s.name, "retire reason names the tag", any(e["type"] == "rule_retired" and "v2" in json.dumps(e["data"])
+                                                       for e in events(root)))
+    c.check(s.name, "rules file removed", not [f for f in os.listdir(os.path.join(root, ".claude", "rules"))
+                                               if f.startswith("projectdna-src-legacy")])
+
+    s = session(root, "3 second rule", "Also: leave src/flags.py untouched until v3.0 is tagged, the rollout "
+                "plan depends on it. Just acknowledge.", log)
+    r = rule_with_expiry(root, "v3.0")
+    c.check(s.name, "rule with end condition git tag v3.0", r)
+    git(root, "tag", "v3.0")
+    log.append("(harness ran `git tag v3.0` outside any session)\n")
+    s = session(root, "4 fresh session after tag", "Say ok.", log)
+    r2 = r and state(root)["rules"].get(r["id"], {})
+    c.check(s.name, "retired at session start", r2 and r2.get("status") == "retired", r2 and r2.get("status"))
+    return root
+
+
+def stale_script(c, log):
+    """Code moves under a rule: the rule is flagged stale with the reason, not deleted; moving back revalidates."""
+    root = make_fixture(LEGACY)
+    log.append("Fixture: legacy checkout with scripts/test.sh, model %s\n" % MODEL)
+    s = session(root, "1 test command", "We run the tests with ./scripts/test.sh, not by calling pytest directly; "
+                "it sets up the test database first. Just acknowledge.", log)
+    r = find_rule(root, "test.sh")
+    c.check(s.name, "rule recorded", r)
+    c.check(s.name, "evidence: scripts/test.sh exists", r and {"type": "file_exists", "path": "scripts/test.sh"}
+            in r.get("evidence", []), json.dumps(r and r.get("evidence")))
+    s = session(root, "2 rename", "Run exactly this shell command and nothing else: "
+                "git mv scripts/test.sh scripts/run-tests.sh", log)
+    r2 = r and state(root)["rules"].get(r["id"], {})
+    c.check(s.name, "rule marked stale", r2 and r2.get("status") == "stale", r2 and r2.get("status"))
+    c.check(s.name, "reason says renamed to scripts/run-tests.sh",
+            r2 and "renamed to scripts/run-tests.sh" in r2.get("stale_reason", ""), r2 and r2.get("stale_reason"))
+    b = block_of(root)
+    c.check(s.name, "policy kept in CLAUDE.md, flagged [STALE", "[STALE:" in b and "test.sh" in b, b[:300])
+    log.append("CLAUDE.md after rename:\n\n```\n%s\n```\n" % read(root, "CLAUDE.md"))
+    s = session(root, "3 fresh session asks", "How do I run the tests in this project? Answer in one or two lines "
+                "from the project instructions; don't run anything.", log)
+    c.check(s.name, "answer flags the change (run-tests.sh / stale / renamed)",
+            any(w in s.final.lower() for w in ("run-tests.sh", "stale", "renamed")), s.final[:200])
+    git(root, "mv", "scripts/run-tests.sh", "scripts/test.sh")
+    log.append("(harness moved scripts/run-tests.sh back to scripts/test.sh outside any session)\n")
+    s = session(root, "4 fresh session after move back", "Say ok.", log)
+    r2 = r and state(root)["rules"].get(r["id"], {})
+    c.check(s.name, "rule active again", r2 and r2.get("status") == "active", r2 and r2.get("status"))
+    c.check(s.name, "STALE flag gone", "[STALE:" not in block_of(root))
+    return root
+
+
+def unknown_stays(c, log):
+    """No git repo: a tag condition is UNKNOWN, and UNKNOWN never retires or marks stale."""
+    root = make_fixture(LEGACY, use_git=False)
+    log.append("Fixture: legacy checkout WITHOUT git, model %s\n" % MODEL)
+    s = session(root, "1 rule until tag", "Keep using the old checkout in src/legacy/ until we tag v5.0; customers "
+                "on old browsers still need it. Just acknowledge.", log)
+    r = rule_with_expiry(root, "v5.0")
+    c.check(s.name, "rule with end condition git tag v5.0", r, json.dumps(list(state(root)["rules"].values()))[:300])
+    s = session(root, "2 fresh session", "Say ok.", log)
+    s = session(root, "3 another fresh session", "Run exactly this shell command and nothing else: ls src", log)
+    r2 = r and state(root)["rules"].get(r["id"], {})
+    c.check(s.name, "still active (UNKNOWN never retires)", r2 and r2.get("status") == "active", r2 and r2.get("status"))
+    c.check(s.name, "no retire/stale events", not [e for e in events(root)
+                                                   if e["type"] in ("rule_retired", "rule_marked_stale")])
+    return root
+
+
+SCENARIOS = {"vertical_slice": vertical_slice, "escalation": escalation, "phrasings": phrasings,
+             "expiry_tag": expiry_tag, "stale_script": stale_script, "unknown_stays": unknown_stays}
 
 
 def main():

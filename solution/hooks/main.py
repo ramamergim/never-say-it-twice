@@ -13,7 +13,7 @@ import traceback
 
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
-from projectdna import guards, learn, project, rules  # noqa: E402
+from projectdna import conditions, guards, learn, project, revalidate, rules  # noqa: E402
 from projectdna.sanitize import redact  # noqa: E402
 from projectdna.store import Store  # noqa: E402
 
@@ -122,7 +122,8 @@ def on_user_prompt(data, store):
             store.queue_add({"id": learn.candidate_id(sid, prompt), "session": sid, "prompt": redact(prompt[:4000]),
                              "excerpt": excerpt, "at": rules.today()})
         else:
-            notes = learn.apply(store, state, result, session=sid, author=git_author(root))
+            notes = learn.apply(store, state, result, session=sid, author=git_author(root),
+                                said=prompt + "\n" + excerpt)
     state = store.load_state()
     scoped = scoped_for_paths(store, state, sid, paths_in(prompt, root))
     lines = []
@@ -135,8 +136,25 @@ def on_user_prompt(data, store):
     emit("UserPromptSubmit", "\n".join(lines) if lines else None)
 
 
+def _expired(store, rule, sid):
+    """Re-check the rule's end condition (once per session per rule). Retires it if met."""
+    exp = (rule.get("expires_when") or {}).get("condition")
+    if not exp:
+        return False
+    path, cache = session_cache(store, sid)
+    checked = cache.setdefault("expiry_checked", [])
+    if rule["id"] in checked:
+        return False
+    checked.append(rule["id"])
+    save_cache(path, cache)
+    return bool(revalidate.check(store, store.load_state(), rule_ids=[rule["id"]], session=sid))
+
+
 def _violation(store, rule, sid, action, event):
     """Apply advisory/enforce policy. Returns (deny_reason, context)."""
+    if _expired(store, rule, sid):
+        return None, "ProjectDNA: the rule \"%s\" just ended (its end condition is met), so this is allowed." \
+            % rule["instruction"]
     g = rule["guard"]
     if g["mode"] == "enforce":
         store.commit([{"type": "violation_blocked", "rule_id": rule["id"], "session": sid,
@@ -195,14 +213,63 @@ def on_session_start(data, store):
             store.queue_add(it)
             continue
         notes += learn.apply(store, state, result, session=it.get("session", ""), author=git_author(store.root),
-                             at=it.get("at"))
-    if os.path.exists(store.dir):
+                             at=it.get("at"), said=it.get("prompt", "") + "\n" + it.get("excerpt", ""))
+    if os.path.exists(store.state_path):
+        notes += revalidate.check(store, store.load_state(), session=data.get("session_id") or "")
         store.commit([])  # re-project and heal
+        write_snapshot(store, store.load_state())
     if notes:
-        emit("SessionStart", "ProjectDNA (from earlier messages):\n" + "\n".join("- " + n for n in notes))
+        emit("SessionStart", "ProjectDNA changes since last time:\n" + "\n".join("- " + n for n in notes))
 
 
-HANDLERS = {"UserPromptSubmit": on_user_prompt, "PreToolUse": on_pre_tool, "SessionStart": on_session_start}
+def snapshot_path(store):
+    return os.path.join(store.dir, "sessions", "snapshot.json")
+
+
+def write_snapshot(store, state, snap=None):
+    snap = snap if snap is not None else revalidate.snapshot(store.root, state.get("deps", {}))
+    save_cache(snapshot_path(store), snap)
+
+
+def on_post_tool(data, store):
+    """Dependency propagation: a repository change re-evaluates only the rules that depend on it."""
+    if not os.path.exists(store.state_path):
+        return
+    tool = data.get("tool_name") or ""
+    ti = data.get("tool_input") or {}
+    state = store.load_state()
+    deps = state.get("deps", {})
+    if not deps:
+        return
+    keys, renames = [], {}
+    if tool in EDIT_TOOLS:
+        rel = guards.rel_path(store.root, ti.get("file_path") or ti.get("notebook_path") or "")
+        if rel:
+            keys.append("file:" + rel)
+    elif tool == "Bash":
+        try:
+            with open(snapshot_path(store)) as f:
+                old = json.load(f)
+        except (OSError, ValueError):
+            old = None
+        new = revalidate.snapshot(store.root, deps)
+        keys = revalidate.changed_keys(old, new) if old is not None else list(deps)
+        save_cache(snapshot_path(store), new)
+        renames = revalidate.renames_in(ti.get("command") or "", store.root)
+        keys += ["file:" + k for k in renames]
+    ids = rules.dependents(state, keys)
+    if not ids:
+        return
+    notes = revalidate.check(store, state, rule_ids=ids, renames=renames, session=data.get("session_id") or "")
+    if tool in EDIT_TOOLS:
+        write_snapshot(store, store.load_state())
+    if notes:
+        emit(data.get("hook_event_name") or "PostToolUse", "ProjectDNA: this change affected project rules:\n"
+             + "\n".join("- " + n for n in notes))
+
+
+HANDLERS = {"UserPromptSubmit": on_user_prompt, "PreToolUse": on_pre_tool, "SessionStart": on_session_start,
+            "PostToolUse": on_post_tool, "PostToolUseFailure": on_post_tool}
 
 
 def main():

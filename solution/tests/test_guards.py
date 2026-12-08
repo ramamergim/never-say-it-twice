@@ -46,6 +46,25 @@ class TestCommandMatcher(unittest.TestCase):
         self.assertTrue(m(NPM, "npm install 'oops"))
 
 
+FORCE = {"type": "command", "mode": "enforce",
+         "config": {"executable": "git", "subcommands": ["push"], "flags": ["--force", "-f"]}}
+
+
+class TestFlagGuard(unittest.TestCase):
+    def test_force_push(self):
+        for c in ("git push --force", "git push -f origin main", "git push origin main --force",
+                  "git push --force=true", "git push -fu origin x", "cd repo && git push -f"):
+            self.assertTrue(m(FORCE, c), c)
+        for c in ("git push", "git push origin main", "git push --force-with-lease", "git fetch -f",
+                  "git commit -m 'no --force'", "echo git push -f", "git push origin -- -f"):
+            self.assertFalse(m(FORCE, c), c)
+
+    def test_self_test_passes(self):
+        g = rules.validate_guard(FORCE)
+        self.assertEqual(g["config"]["flags"], ["--force", "-f"])
+        self.assertEqual(guards.self_test(g), [])
+
+
 class TestPathGuard(unittest.TestCase):
     def test_paths(self):
         self.assertTrue(guards.matches(LEGACY, rel="src/legacy/a.ts"))

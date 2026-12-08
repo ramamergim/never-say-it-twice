@@ -106,3 +106,139 @@ def describe(a):
     if t == "date_after":
         return "it is after %s" % a["date"]
     return t
+
+
+# ---------------------------------------------------------------- evaluation (three-valued)
+# True / False / None (UNKNOWN). UNKNOWN never retires and never marks stale.
+import datetime as _dt  # noqa: E402
+import fnmatch as _fn  # noqa: E402
+import json as _json  # noqa: E402
+import os as _os  # noqa: E402
+import subprocess as _sp  # noqa: E402
+
+
+def git_tags(root):
+    """List of tags, or None if this is not a git repo / git is unavailable."""
+    try:
+        p = _sp.run(["git", "-C", root, "tag", "-l"], capture_output=True, text=True, timeout=5)
+    except (OSError, _sp.TimeoutExpired):
+        return None
+    if p.returncode != 0:
+        return None
+    return [t.strip() for t in p.stdout.splitlines() if t.strip()]
+
+
+def _json_field(data, field):
+    cur = data
+    for part in field.split("."):
+        if isinstance(cur, dict) and part in cur:
+            cur = cur[part]
+        elif isinstance(cur, list) and part.isdigit() and int(part) < len(cur):
+            cur = cur[int(part)]
+        else:
+            return None, False
+    return cur, True
+
+
+def _read(root, rel, limit=500000):
+    p = _os.path.join(root, rel)
+    if not _os.path.isfile(p):
+        return None
+    try:
+        with open(p, "r", errors="replace") as f:
+            return f.read(limit)
+    except OSError:
+        return None
+
+
+def script_exists(root, name):
+    """True/False if a manifest that can define scripts exists; None if there is none to look at."""
+    looked = False
+    pkg = _read(root, "package.json")
+    if pkg is not None:
+        looked = True
+        try:
+            if name in (_json.loads(pkg).get("scripts") or {}):
+                return True
+        except (ValueError, AttributeError):
+            pass
+    for mf in ("Makefile", "makefile", "justfile"):
+        t = _read(root, mf)
+        if t is not None:
+            looked = True
+            if re.search(r"(?m)^%s\s*:(?!=)" % re.escape(name), t):
+                return True
+    comp = _read(root, "composer.json")
+    if comp is not None:
+        looked = True
+        try:
+            if name in (_json.loads(comp).get("scripts") or {}):
+                return True
+        except (ValueError, AttributeError):
+            pass
+    py = _read(root, "pyproject.toml")
+    if py is not None:
+        looked = True
+        if re.search(r"(?ms)^\[(?:project\.scripts|tool\.poetry\.scripts|tool\.pdm\.scripts|tool\.taskipy\.tasks|"
+                     r"tool\.poe\.tasks)\][^\[]*?^\s*\"?%s\"?\s*=" % re.escape(name), py):
+            return True
+    tf = _read(root, "Taskfile.yml")
+    if tf is not None:
+        looked = True
+        if re.search(r"(?m)^\s{2}%s\s*:" % re.escape(name), tf):
+            return True
+    return False if looked else None
+
+
+def evaluate(atom, root, today=None, tags=None):
+    """Three-valued check of one atom against the project at root."""
+    try:
+        t = atom["type"]
+        if t == "file_exists":
+            return _os.path.exists(_os.path.join(root, atom["path"]))
+        if t == "file_missing":
+            return not _os.path.exists(_os.path.join(root, atom["path"]))
+        if t == "git_tag_exists":
+            tags = git_tags(root) if tags is None else tags
+            if tags is None:
+                return None
+            return any(_fn.fnmatchcase(x, atom["pattern"]) for x in tags)
+        if t == "json_field_matches":
+            raw = _read(root, atom["file"])
+            if raw is None:
+                return None
+            try:
+                val, found = _json_field(_json.loads(raw), atom["field"])
+            except ValueError:
+                return None
+            if not found:
+                return False
+            sval = val if isinstance(val, str) else _json.dumps(val)
+            return re.search(atom["pattern"], sval) is not None
+        if t == "package_script_exists":
+            return script_exists(root, atom["name"])
+        if t == "date_after":
+            today = today or _dt.date.today().isoformat()
+            return today > atom["date"]
+    except (KeyError, re.error, OSError):
+        return None
+    return None
+
+
+def why_false(atom, renames=None):
+    """Plain reason an evidence atom no longer holds ("scripts/test.sh was renamed to scripts/run.sh")."""
+    renames = renames or {}
+    t = atom["type"]
+    if t == "file_exists":
+        if atom["path"] in renames:
+            return "%s was renamed to %s" % (atom["path"], renames[atom["path"]])
+        return "%s no longer exists" % atom["path"]
+    if t == "file_missing":
+        return "%s exists again" % atom["path"]
+    if t == "package_script_exists":
+        return "no %s script/target is defined any more" % atom["name"]
+    if t == "json_field_matches":
+        return "%s field %s no longer matches %s" % (atom["file"], atom["field"], atom["pattern"])
+    if t == "git_tag_exists":
+        return "no git tag matches %s" % atom["pattern"]
+    return describe(atom) + " is no longer true"

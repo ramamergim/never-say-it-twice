@@ -11,7 +11,7 @@ import subprocess
 from . import guards, rules
 from .sanitize import redact
 
-MODEL = os.environ.get("PROJECTDNA_MODEL", "haiku")
+MODEL = os.environ.get("PROJECTDNA_MODEL", "sonnet")
 TIMEOUT = int(os.environ.get("PROJECTDNA_TIMEOUT", "25"))
 
 _ATOM = {
@@ -37,6 +37,7 @@ SCHEMA = {
             "is_correction": {"type": "boolean"},
             "instruction": {"type": "string"},
             "rationale": {"type": "string"},
+            "reason_quote": {"type": "string"},
             "author_kind": {"enum": ["explicit_user", "accepted_proposal", "inferred"]},
             "scope_paths": {"type": "array", "items": {"type": "string"}},
             "expires_when": _ATOM,
@@ -47,6 +48,7 @@ SCHEMA = {
                     "type": {"enum": ["command", "path_protect"]},
                     "executable": {"type": "string"},
                     "subcommands": {"type": "array", "items": {"type": "string"}},
+                    "flags": {"type": "array", "items": {"type": "string"}},
                     "globs": {"type": "array", "items": {"type": "string"}},
                     "alternative": {"type": "string"},
                     "should_block": {"type": "array", "items": {"type": "string"}},
@@ -68,7 +70,8 @@ A durable decision is a convention, constraint, preference or project fact meant
 one-off task ("fix this bug", "run make deploy now"), a question, small talk, an instruction for this reply only.
 
 Ops:
-- add: a new decision. instruction = one short imperative sentence a future assistant can follow.
+- add: a new decision. instruction = one short imperative sentence a future assistant can follow. It states the
+  rule only; the reason goes in rationale, never in the instruction too.
 - supersede: the message changes or reverses an EXISTING rule (give its id as target_id). instruction = the new
   rule. If the new state needs no rule at all, use retire instead.
 - retire: the message ends an existing rule without a replacement ("that rule no longer applies", "X is fine now").
@@ -80,6 +83,11 @@ Fields:
 - author_kind: explicit_user if the developer stated it; accepted_proposal if they accepted something the
   assistant proposed ("yes, do that from now on") - then write the instruction from the proposal; inferred otherwise.
 - rationale: the reason ONLY if the developer (or the accepted proposal) gave one. Never invent one. "" if none.
+  Any explanation or supporting fact the developer gives for the decision is the reason, with or without
+  "because" (e.g. a clause after a comma or semicolon that says why): put it here and leave it out of instruction.
+  Example: "deploy only from main, staging breaks otherwise" -> instruction "Deploy only from main.",
+  rationale "Staging breaks otherwise.", reason_quote "staging breaks otherwise".
+- reason_quote: the developer's own words that give the reason, copied exactly from the message; "" if none.
 - scope_paths: project-relative folders/files/globs the rule is limited to (e.g. "src/legacy/**"); [] if repo-wide.
 - expires_when: only if an end condition is stated and expressible: git_tag_exists{pattern}, file_exists{path},
   file_missing{path}, json_field_matches{file,field,pattern}, package_script_exists{name}, date_after{date YYYY-MM-DD}.
@@ -87,7 +95,8 @@ Fields:
 - guard: include one whenever the rule steers away from a specific shell command, including soft wording
   ("don't run X", "never X", "prefer Y over X", "use Y instead of X", "use pnpm, not npm"): type command,
   executable = the program to avoid ("npm", "make"), subcommands = the avoided subcommands incl. aliases
-  (["install","i","add"]; [] = any use of the program). For rules against editing specific files: type
+  (["install","i","add"]; [] = any use of the program), flags = only when the rule is about a flag, with its
+  short form (git push --force: subcommands ["push"], flags ["--force","-f"]; else []). For rules against editing specific files: type
   path_protect with globs. alternative = what to do instead. should_block/should_allow = 2 example commands (or
   paths) each. A guard only reminds at first; the plugin blocks only after the rule is broken again, so include it
   even for preferences. No guard for rules that name no command or file.
@@ -175,13 +184,27 @@ def _guard_from(cand):
     return rules.validate_guard({
         "type": g.get("type"),
         "config": {"executable": g.get("executable"), "subcommands": g.get("subcommands") or [],
+                   "flags": g.get("flags") or [],
                    "globs": g.get("globs") or []},
         "alternative": g.get("alternative"),
         "tests": {"block": g.get("should_block") or [], "allow": g.get("should_allow") or []},
     })
 
 
-def apply(store, state, result, session="", author="", at=None):
+def grounded_reason(cand, said):
+    """The model's rationale; if empty, the developer's exact words, but only if they really said them."""
+    rat = cand.get("rationale") if isinstance(cand.get("rationale"), str) else ""
+    if rat.strip():
+        return rat
+    q = cand.get("reason_quote") if isinstance(cand.get("reason_quote"), str) else ""
+    q = q.strip().strip("\"'")
+    norm = lambda x: " ".join(x.lower().split())
+    if len(q) >= 6 and said and norm(q) in norm(said):
+        return q[0].upper() + q[1:]
+    return ""
+
+
+def apply(store, state, result, session="", author="", at=None, said=""):
     """Turn validated candidates into events. Returns human-readable notes for the session context."""
     notes, evs = [], []
     live = {rid: r for rid, r in state.get("rules", {}).items() if r.get("status") in rules.LIVE}
@@ -215,7 +238,7 @@ def apply(store, state, result, session="", author="", at=None):
         if op not in ("add", "supersede"):
             continue
         kind = cand.get("author_kind") if cand.get("author_kind") in ("explicit_user", "accepted_proposal") else "inferred"
-        d = {"instruction": cand.get("instruction"), "rationale": cand.get("rationale"),
+        d = {"instruction": cand.get("instruction"), "rationale": grounded_reason(cand, said),
              "scope_paths": cand.get("scope_paths") or [], "expires_when": cand.get("expires_when"),
              "evidence": cand.get("evidence") or [],
              "source": {"kind": kind, "author": author, "session": session, "at": at or rules.today()}}

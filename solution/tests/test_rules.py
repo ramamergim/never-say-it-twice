@@ -28,9 +28,30 @@ class TestMakeRule(unittest.TestCase):
     def test_guard_validated(self):
         g = rules.validate_guard({"type": "command", "config": {"executable": "npm", "subcommands": ["install", "i"]},
                                   "mode": "enforce", "alternative": "use pnpm add"})
-        self.assertEqual(g["config"], {"executable": "npm", "subcommands": ["install", "i"]})
+        self.assertEqual(g["config"], {"executable": "npm", "subcommands": ["install", "i"], "flags": []})
         self.assertEqual(g["mode"], "enforce")
         self.assertIsNone(rules.validate_guard({"type": "path_protect", "config": {"globs": ["../x"]}}))
+
+
+class TestStripReason(unittest.TestCase):
+    def test_reason_said_once(self):
+        cases = [
+            ("Never run `make deploy` directly; it skips the changelog step. Use `make release` instead.",
+             "It skips the changelog step.", "Never run `make deploy` directly. Use `make release` instead."),
+            ("Use pnpm instead of npm because the lockfile is pnpm-lock.yaml", "the lockfile is pnpm-lock.yaml",
+             "Use pnpm instead of npm"),
+            ("Run tests with ./scripts/test.sh since it sets up the test database.",
+             "it sets up the test database", "Run tests with ./scripts/test.sh"),
+        ]
+        for ins, rat, want in cases:
+            self.assertEqual(rules.strip_reason(ins, rat).rstrip("."), want.rstrip("."))
+
+    def test_kept_when_not_a_restatement(self):
+        ins = "Use make release instead of make deploy."
+        self.assertEqual(rules.strip_reason(ins, "make deploy skips the changelog"), ins)
+        self.assertEqual(rules.strip_reason(ins, ""), ins)
+        self.assertEqual(rules.make_rule({"instruction": "Keep functions short as agreed",
+                                          "rationale": "reviews"})["instruction"], "Keep functions short as agreed")
 
 
 class TestReduce(unittest.TestCase):

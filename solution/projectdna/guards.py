@@ -9,6 +9,7 @@ Command matching works on parsed shell segments, never on substrings:
 """
 import fnmatch
 import os
+import re
 import shlex
 
 from . import conditions
@@ -100,16 +101,31 @@ def _subcommand_candidates(args):
     return out
 
 
+def _has_flag(args, flags):
+    """True if any of the flags is present: --force, --force=x, or -f inside a short-flag cluster like -fu."""
+    for a in args:
+        if a == "--":
+            break
+        for f in flags:
+            if a == f or (f.startswith("--") and a.startswith(f + "=")):
+                return True
+            if len(f) == 2 and f[0] == "-" and f[1] != "-" and re.match(r"^-[A-Za-z]+$", a) and f[1] in a[1:]:
+                return True
+    return False
+
+
 def command_matches(config, cmd):
     exe = config.get("executable")
     subs = config.get("subcommands") or []
+    flags = config.get("flags") or []
     for e, args in simple_commands(cmd):
         if e != exe:
             continue
-        if not subs:
-            return True
-        if any(c in subs for c in _subcommand_candidates(args)):
-            return True
+        if subs and not any(c in subs for c in _subcommand_candidates(args)):
+            continue
+        if flags and not _has_flag(args, flags):
+            continue
+        return True
     return False
 
 
@@ -158,11 +174,15 @@ def generated_tests(guard):
     if guard["type"] == "command":
         exe = guard["config"]["executable"]
         sub = (guard["config"]["subcommands"] or [""])[0]
-        x = (exe + " " + sub).strip()
-        block = [x + " some-arg", "sudo " + x + " --flag", "cd sub && " + x, "FOO=1 " + x]
-        allow = ["echo " + x, exe + "x " + sub, "x" + exe + " " + sub, "grep '%s' notes.txt" % x]
+        flags = guard["config"].get("flags") or []
+        base = (exe + " " + sub).strip()
+        x = (base + " " + flags[0]) if flags else base
+        block = [x + " some-arg", "sudo " + x + " --other", "cd sub && " + x, "FOO=1 " + x]
+        allow = ["echo " + x, exe + "x " + x[len(exe) + 1:], "x" + x, "grep '%s' notes.txt" % x]
         if sub:
-            allow.append(exe + " zz-unrelated-subcommand")
+            allow.append(exe + " zz-unrelated-subcommand" + ((" " + flags[0]) if flags else ""))
+        if flags:
+            allow.append(base + " some-arg")
         return block, allow
     g = guard["config"]["globs"][0]
     base = g.split("*")[0].rstrip("/") or "x"
@@ -191,5 +211,6 @@ def self_test(guard):
 def describe(guard):
     if guard["type"] == "command":
         c = guard["config"]
-        return "`%s%s`" % (c["executable"], (" " + "|".join(c["subcommands"])) if c["subcommands"] else "")
+        return "`%s%s%s`" % (c["executable"], (" " + "|".join(c["subcommands"])) if c["subcommands"] else "",
+                             (" " + "|".join(c.get("flags") or [])) if c.get("flags") else "")
     return "editing " + ", ".join(guard["config"]["globs"])

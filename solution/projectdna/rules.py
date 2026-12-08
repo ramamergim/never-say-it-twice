@@ -61,8 +61,9 @@ def validate_guard(g):
         exe = cfg.get("executable")
         if not isinstance(exe, str) or not _TOKEN_RE.match(exe.strip()) or "/" in exe.strip():
             return None
-        subs = [s for s in _str_list(cfg.get("subcommands")) if _TOKEN_RE.match(s)]
-        out["config"] = {"executable": exe.strip(), "subcommands": subs}
+        subs = [s for s in _str_list(cfg.get("subcommands")) if _TOKEN_RE.match(s) and not s.startswith("-")]
+        flags = [f for f in _str_list(cfg.get("flags")) if re.match(r"^--?[A-Za-z0-9][A-Za-z0-9-]*$", f)]
+        out["config"] = {"executable": exe.strip(), "subcommands": subs, "flags": flags}
     else:
         globs = []
         for gl in _str_list(cfg.get("globs")):
@@ -75,6 +76,35 @@ def validate_guard(g):
     tests = g.get("tests") if isinstance(g.get("tests"), dict) else {}
     out["tests"] = {"block": _str_list(tests.get("block"), 8), "allow": _str_list(tests.get("allow"), 8)}
     return out
+
+
+_WORD = re.compile(r"[a-z0-9]+")
+_STOP = {"the", "a", "an", "it", "is", "are", "be", "to", "of", "and", "or", "in", "on", "for", "this", "that",
+         "we", "our", "so", "its", "it's", "was", "were", "has", "have"}
+
+
+def _words(s):
+    return [w for w in _WORD.findall((s or "").lower()) if w not in _STOP]
+
+
+def strip_reason(instruction, rationale):
+    """Say the reason once: drop clauses of the instruction that only restate the rationale."""
+    rat = set(_words(rationale))
+    if not rat or not instruction:
+        return instruction
+    def restates(clause):
+        w = _words(clause)
+        return len(w) >= 2 and sum(1 for x in w if x in rat) >= 0.7 * len(w)
+    # "..., because X" / "... since X" / "... as X"
+    m = re.search(r"[,;]?\s+\b(because|since|as|so that|given that)\b\s+((?:[^.;]|\.(?=\S))*)", instruction, re.I)
+    if m and restates(m.group(2)):
+        instruction = (instruction[:m.start()] + instruction[m.end():]).strip()
+    parts = re.split(r"(?<=[.;])\s+", instruction)
+    kept = [p for p in parts if not restates(p.rstrip(".;"))]
+    out = " ".join(kept).strip() if kept else instruction
+    out = re.sub(r"[;,]\s*$", "", out).strip()
+    out = re.sub(r";\s*(?=[A-Z])", ". ", out)
+    return out or instruction
 
 
 def make_rule(d, session="", author="", kind="explicit_user"):
@@ -103,10 +133,12 @@ def make_rule(d, session="", author="", kind="explicit_user"):
     exp = conditions.validate_atom(exp) if exp else None
     evidence = [a for a in (conditions.validate_atom(x) for x in (d.get("evidence") or [])) if a]
     guard = validate_guard(d.get("guard")) if d.get("guard") else None
+    rationale = _text(d.get("rationale"), 300)
+    instruction = strip_reason(instruction, rationale)
     rule = {
         "id": d.get("id") if isinstance(d.get("id"), str) and d.get("id") else new_id(),
         "instruction": instruction,
-        "rationale": _text(d.get("rationale"), 300),
+        "rationale": rationale,
         "source": {
             "author": _text(src.get("author", author), 80),
             "kind": k,

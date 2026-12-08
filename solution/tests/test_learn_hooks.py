@@ -88,6 +88,13 @@ class TestApply(unittest.TestCase):
             self.assertFalse(os.path.exists(os.path.join(root, "CLAUDE.md")) and
                              "projectdna:start" in open(os.path.join(root, "CLAUDE.md")).read())
 
+    def test_reason_quote_must_be_grounded(self):
+        said = "From now on use pnpm instead of npm, the lockfile is pnpm-lock.yaml."
+        self.assertEqual(learn.grounded_reason({"rationale": "", "reason_quote": "the lockfile is pnpm-lock.yaml"},
+                                               said), "The lockfile is pnpm-lock.yaml")
+        self.assertEqual(learn.grounded_reason({"rationale": "", "reason_quote": "npm is slow"}, said), "")
+        self.assertEqual(learn.grounded_reason({"rationale": "given", "reason_quote": "x"}, said), "given")
+
     def test_unknown_target_and_junk_ignored(self):
         with TempProject() as root:
             st = Store(root)
