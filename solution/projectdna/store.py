@@ -41,7 +41,7 @@ class Store:
         gi = os.path.join(self.dir, ".gitignore")
         if not os.path.exists(gi):
             with open(gi, "w") as f:
-                f.write("# ProjectDNA: local working files, never commit\n.lock/\nqueue.jsonl\nsessions/\n*.tmp\n")
+                f.write("# ProjectDNA: local working files, never commit\n.lock/\nqueue.jsonl\nsessions/\nerrors.log\n*.tmp\n")
 
     @contextlib.contextmanager
     def lock(self):

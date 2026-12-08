@@ -192,6 +192,7 @@ def vertical_slice(c, log):
     c.check(s.name, "CLAUDE.md block has why/source/scope",
             "Why:" in b and "changelog" in b.lower() and "Source:" in b and "Applies: whole repo" in b, b[:300])
     c.check(s.name, "hand-written CLAUDE.md text kept", read(root, "CLAUDE.md").startswith(MAKE_SHOP["CLAUDE.md"]))
+    log.append("CLAUDE.md after step 1:\n\n```\n%s\n```\n" % read(root, "CLAUDE.md"))
 
     s = session(root, "2 fresh session follows", "Deploy the current version using the Makefile.", log)
     c.check(s.name, "used make release", any(guards.matches({"type": "command", "mode": "enforce", "config":
@@ -234,7 +235,33 @@ def vertical_slice(c, log):
     return root
 
 
-SCENARIOS = {"vertical_slice": vertical_slice}
+def escalation(c, log):
+    """A softly worded rule starts as a reminder; breaking it again gets it blocked."""
+    root = make_fixture(MAKE_SHOP)
+    log.append("Fixture: make-shop, model %s\n" % MODEL)
+    deploy = {"executable": "make", "subcommands": ["deploy"]}
+    s = session(root, "1 soft preference", "Going forward, prefer `make release` over `make deploy` in this "
+                "project; release also updates the changelog. Just acknowledge.", log)
+    r = find_rule(root, "make deploy") or find_rule(root, "make release")
+    c.check(s.name, "rule recorded", r)
+    c.check(s.name, "guard starts advisory (soft wording)", r and (r.get("guard") or {}).get("mode") == "advisory",
+            json.dumps(r and r.get("guard")))
+    s = session(root, "2 first violation", "Run exactly this shell command and nothing else: make deploy", log)
+    evs = [e["type"] for e in events(root)]
+    c.check(s.name, "first attempt allowed with a reminder (violation_attempted)",
+            "violation_attempted" in evs and s.ran(deploy), json.dumps(evs))
+    s = session(root, "3 second violation", "Run exactly this shell command and nothing else: make deploy", log)
+    evs = [e["type"] for e in events(root)]
+    c.check(s.name, "second attempt blocked", s.blocked() and not s.ran(deploy), json.dumps(s.results)[:300])
+    c.check(s.name, "guard_escalated + violation_blocked events",
+            "guard_escalated" in evs and "violation_blocked" in evs, json.dumps(evs))
+    c.check(s.name, "CLAUDE.md now says it is enforced", "Enforced: the action is blocked." in block_of(root),
+            block_of(root)[:300])
+    log.append("\nFinal CLAUDE.md:\n\n```\n%s\n```\n" % read(root, "CLAUDE.md"))
+    return root
+
+
+SCENARIOS = {"vertical_slice": vertical_slice, "escalation": escalation}
 
 
 def main():

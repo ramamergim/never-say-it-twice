@@ -1,0 +1,252 @@
+"""Learning from what the developer says: one `claude -p` call per prompt, strict JSON out, strict validation in.
+
+The model only proposes. Every candidate is validated here and turned into events; anything invalid is dropped.
+The only network call this plugin makes is this `claude -p` (headless Claude Code with the user's own login).
+"""
+import hashlib
+import json
+import os
+import subprocess
+
+from . import guards, rules
+from .sanitize import redact
+
+MODEL = os.environ.get("PROJECTDNA_MODEL", "haiku")
+TIMEOUT = int(os.environ.get("PROJECTDNA_TIMEOUT", "25"))
+
+_ATOM = {
+    "type": "object",
+    "properties": {
+        "type": {"enum": ["git_tag_exists", "file_exists", "file_missing", "json_field_matches",
+                          "package_script_exists", "date_after"]},
+        "path": {"type": "string"}, "pattern": {"type": "string"}, "file": {"type": "string"},
+        "field": {"type": "string"}, "name": {"type": "string"}, "date": {"type": "string"},
+    },
+    "required": ["type"],
+}
+
+SCHEMA = {
+    "type": "object",
+    "required": ["candidates"],
+    "properties": {"candidates": {"type": "array", "items": {
+        "type": "object",
+        "required": ["op", "instruction", "is_correction", "author_kind"],
+        "properties": {
+            "op": {"enum": ["add", "supersede", "duplicate", "retire", "none"]},
+            "target_id": {"type": "string"},
+            "is_correction": {"type": "boolean"},
+            "instruction": {"type": "string"},
+            "rationale": {"type": "string"},
+            "author_kind": {"enum": ["explicit_user", "accepted_proposal", "inferred"]},
+            "scope_paths": {"type": "array", "items": {"type": "string"}},
+            "expires_when": _ATOM,
+            "evidence": {"type": "array", "items": _ATOM},
+            "guard": {
+                "type": "object",
+                "properties": {
+                    "type": {"enum": ["command", "path_protect"]},
+                    "executable": {"type": "string"},
+                    "subcommands": {"type": "array", "items": {"type": "string"}},
+                    "globs": {"type": "array", "items": {"type": "string"}},
+                    "alternative": {"type": "string"},
+                    "should_block": {"type": "array", "items": {"type": "string"}},
+                    "should_allow": {"type": "array", "items": {"type": "string"}},
+                },
+                "required": ["type"],
+            },
+            "enforce_immediately": {"type": "boolean"},
+        },
+    }}},
+}
+
+SYSTEM = """You maintain a coding project's memory of durable decisions. You read one developer message (and the
+assistant message just before it) and return JSON candidates. Most messages contain NO durable decision: then
+return {"candidates": []}.
+
+A durable decision is a convention, constraint, preference or project fact meant to hold beyond the current task:
+"use pnpm, not npm", "don't touch src/legacy until v2.4 is tagged", "tests run with make test". NOT durable: a
+one-off task ("fix this bug", "run make deploy now"), a question, small talk, an instruction for this reply only.
+
+Ops:
+- add: a new decision. instruction = one short imperative sentence a future assistant can follow.
+- supersede: the message changes or reverses an EXISTING rule (give its id as target_id). instruction = the new
+  rule. If the new state needs no rule at all, use retire instead.
+- retire: the message ends an existing rule without a replacement ("that rule no longer applies", "X is fine now").
+- duplicate: the message restates an existing rule with the same meaning (target_id). is_correction = true when the
+  developer is repeating it because the assistant broke it or is about to.
+- none: nothing to record.
+
+Fields:
+- author_kind: explicit_user if the developer stated it; accepted_proposal if they accepted something the
+  assistant proposed ("yes, do that from now on") - then write the instruction from the proposal; inferred otherwise.
+- rationale: the reason ONLY if the developer (or the accepted proposal) gave one. Never invent one. "" if none.
+- scope_paths: project-relative folders/files/globs the rule is limited to (e.g. "src/legacy/**"); [] if repo-wide.
+- expires_when: only if an end condition is stated and expressible: git_tag_exists{pattern}, file_exists{path},
+  file_missing{path}, json_field_matches{file,field,pattern}, package_script_exists{name}, date_after{date YYYY-MM-DD}.
+- evidence: facts the rule relies on that can be checked (e.g. file_exists scripts/test.sh, package_script_exists test).
+- guard: include one whenever the rule steers away from a specific shell command, including soft wording
+  ("don't run X", "never X", "prefer Y over X", "use Y instead of X", "use pnpm, not npm"): type command,
+  executable = the program to avoid ("npm", "make"), subcommands = the avoided subcommands incl. aliases
+  (["install","i","add"]; [] = any use of the program). For rules against editing specific files: type
+  path_protect with globs. alternative = what to do instead. should_block/should_allow = 2 example commands (or
+  paths) each. A guard only reminds at first; the plugin blocks only after the rule is broken again, so include it
+  even for preferences. No guard for rules that name no command or file.
+- enforce_immediately: true only if the developer says the action must never happen, must be blocked, or is
+  dangerous. Otherwise false (the plugin reminds first and blocks on repeat).
+Never put secret values (keys, tokens, passwords) in any field."""
+
+
+def last_assistant_text(transcript_path, limit=1200):
+    """Short, sanitized excerpt of the last assistant message (so "yes, do that" can accept a proposal)."""
+    if not transcript_path or not os.path.exists(transcript_path):
+        return ""
+    try:
+        with open(transcript_path, "rb") as f:
+            f.seek(0, 2)
+            size = f.tell()
+            f.seek(max(0, size - 400000))
+            lines = f.read().decode("utf-8", "replace").splitlines()
+    except OSError:
+        return ""
+    for line in reversed(lines):
+        try:
+            ev = json.loads(line)
+        except ValueError:
+            continue
+        if ev.get("type") != "assistant":
+            continue
+        content = (ev.get("message") or {}).get("content")
+        texts = [c.get("text", "") for c in content or [] if isinstance(c, dict) and c.get("type") == "text"]
+        text = " ".join(" ".join(texts).split())
+        if text:
+            return redact(text[-limit:])
+    return ""
+
+
+def rules_digest(state):
+    out = []
+    for r in state.get("rules", {}).values():
+        if r.get("status") in rules.LIVE:
+            out.append({"id": r["id"], "instruction": r["instruction"],
+                        "scope": r.get("scope", {}).get("paths") or "repo-wide",
+                        "from": "existing project file" if r["source"]["kind"] == "existing_instruction" else "learned"})
+    return out
+
+
+def build_prompt(prompt, excerpt, state):
+    return "%s\n\nExisting rules (JSON):\n%s\n\nAssistant's previous message (may be empty):\n<<<\n%s\n>>>\n\n" \
+           "Developer's message:\n<<<\n%s\n>>>\n\nReturn the JSON." % (
+               SYSTEM, json.dumps(rules_digest(state)), excerpt, redact(prompt[:4000]))
+
+
+def call_model(text):
+    """Run `claude -p` once. Returns the parsed object, or None on any failure."""
+    env = dict(os.environ, PROJECTDNA_CHILD="1")
+    cmd = ["claude", "-p", "--model", MODEL, "--setting-sources", "", "--tools", "", "--strict-mcp-config",
+           "--no-session-persistence", "--output-format", "json", "--json-schema", json.dumps(SCHEMA), text]
+    try:
+        p = subprocess.run(cmd, capture_output=True, text=True, timeout=TIMEOUT, env=env,
+                           stdin=subprocess.DEVNULL, cwd=os.environ.get("TMPDIR", "/tmp"))
+    except (OSError, subprocess.TimeoutExpired):
+        return None
+    if p.returncode != 0:
+        return None
+    try:
+        out = json.loads(p.stdout)
+    except ValueError:
+        return None
+    so = out.get("structured_output")
+    if isinstance(so, dict):
+        return so
+    try:
+        return json.loads(out.get("result") or "")
+    except ValueError:
+        return None
+
+
+def candidate_id(session, prompt):
+    return "c-" + hashlib.sha1(("%s\n%s" % (session, prompt)).encode("utf-8", "replace")).hexdigest()[:16]
+
+
+def _guard_from(cand):
+    g = cand.get("guard")
+    if not isinstance(g, dict):
+        return None
+    return rules.validate_guard({
+        "type": g.get("type"),
+        "config": {"executable": g.get("executable"), "subcommands": g.get("subcommands") or [],
+                   "globs": g.get("globs") or []},
+        "alternative": g.get("alternative"),
+        "tests": {"block": g.get("should_block") or [], "allow": g.get("should_allow") or []},
+    })
+
+
+def apply(store, state, result, session="", author="", at=None):
+    """Turn validated candidates into events. Returns human-readable notes for the session context."""
+    notes, evs = [], []
+    live = {rid: r for rid, r in state.get("rules", {}).items() if r.get("status") in rules.LIVE}
+    cands = (result or {}).get("candidates") if isinstance(result, dict) else None
+    for cand in (cands or [])[:5]:
+        if not isinstance(cand, dict):
+            continue
+        op = cand.get("op")
+        target = live.get(cand.get("target_id") or "")
+        if op == "duplicate" and target:
+            if cand.get("is_correction"):
+                evs.append({"type": "rule_repeated", "rule_id": target["id"], "session": session,
+                            "data": {"is_correction": True}})
+                g = target.get("guard")
+                if g and g.get("mode") == "advisory":
+                    evs.append({"type": "guard_escalated", "rule_id": target["id"], "session": session,
+                                "data": {"reason": "developer had to repeat the rule"}})
+                    notes.append("Rule repeated by the developer; its guard now blocks: %s" % target["instruction"])
+                else:
+                    notes.append("Rule repeated by the developer (correction recorded): %s" % target["instruction"])
+            continue
+        if op == "retire" and target:
+            if target["source"]["kind"] == "existing_instruction":
+                notes.append("The developer ended a rule written in %s; that file is theirs, so update it there: %s"
+                             % (target["source"].get("origin") or "a project file", target["instruction"]))
+                continue
+            evs.append({"type": "rule_retired", "rule_id": target["id"], "session": session,
+                        "data": {"reason": redact((cand.get("rationale") or "the developer ended it")[:200])}})
+            notes.append("Retired: %s" % target["instruction"])
+            continue
+        if op not in ("add", "supersede"):
+            continue
+        kind = cand.get("author_kind") if cand.get("author_kind") in ("explicit_user", "accepted_proposal") else "inferred"
+        d = {"instruction": cand.get("instruction"), "rationale": cand.get("rationale"),
+             "scope_paths": cand.get("scope_paths") or [], "expires_when": cand.get("expires_when"),
+             "evidence": cand.get("evidence") or [],
+             "source": {"kind": kind, "author": author, "session": session, "at": at or rules.today()}}
+        if op == "supersede" and target:
+            d["supersedes"] = [target["id"]]
+        rule = rules.make_rule(d)
+        if not rule:
+            continue
+        g = _guard_from(cand)
+        if g:
+            fails = guards.self_test(g)
+            if fails:
+                notes.append("Guard not installed (failed its own tests: %s)" % "; ".join(fails[:2]))
+                g = None
+            elif cand.get("enforce_immediately") and kind == "explicit_user":
+                g["mode"] = "enforce"
+        rule["guard"] = g
+        if op == "supersede" and target and target["source"]["kind"] != "existing_instruction":
+            evs.append({"type": "rule_added", "rule_id": rule["id"], "session": session, "data": {"rule": rule}})
+            evs.append({"type": "rule_superseded", "rule_id": target["id"], "session": session,
+                        "data": {"new_id": rule["id"]}})
+            notes.append("Replaced: \"%s\" -> \"%s\"" % (target["instruction"], rule["instruction"]))
+        else:
+            if op == "supersede" and target:  # conflicts with a hand-written rule: never edit their file
+                rule["conflicts_with"] = [target["id"]]
+                notes.append("Conflicts with a rule in %s (\"%s\"); the developer should update that file."
+                             % (target["source"].get("origin") or "a project file", target["instruction"]))
+            evs.append({"type": "rule_added", "rule_id": rule["id"], "session": session, "data": {"rule": rule}})
+            notes.append("Recorded: %s%s" % (rule["instruction"],
+                                              " (blocked from now on)" if g and g["mode"] == "enforce" else ""))
+        live[rule["id"]] = rule
+    if evs:
+        store.commit(evs)
+    return notes

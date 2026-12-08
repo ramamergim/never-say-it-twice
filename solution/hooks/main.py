@@ -1,0 +1,233 @@
+#!/usr/bin/env python3
+"""ProjectDNA hook entry point: `main.py <Event>` with the hook input on stdin.
+
+Never breaks Claude Code: any internal error allows the action and is logged (sanitized) to
+.projectdna/errors.log. Exits at once inside the nested `claude -p` (PROJECTDNA_CHILD=1).
+"""
+import json
+import os
+import re
+import subprocess
+import sys
+import traceback
+
+sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
+
+from projectdna import guards, learn, project, rules  # noqa: E402
+from projectdna.sanitize import redact  # noqa: E402
+from projectdna.store import Store  # noqa: E402
+
+EDIT_TOOLS = ("Edit", "Write", "MultiEdit", "NotebookEdit")
+_PATHISH = re.compile(r"[\w.@~-]*/[\w./@-]*|[\w-]+\.[A-Za-z0-9]{1,6}\b")
+
+
+# ---------------------------------------------------------------- helpers
+def emit(event, context=None, deny=None):
+    out = {"hookSpecificOutput": {"hookEventName": event}}
+    if deny:
+        out["hookSpecificOutput"]["permissionDecision"] = "deny"
+        out["hookSpecificOutput"]["permissionDecisionReason"] = deny
+    if context:
+        out["hookSpecificOutput"]["additionalContext"] = context
+    if deny or context:
+        sys.stdout.write(json.dumps(out))
+
+
+def project_root(data):
+    return os.environ.get("CLAUDE_PROJECT_DIR") or data.get("cwd") or os.getcwd()
+
+
+def git_author(root):
+    try:
+        p = subprocess.run(["git", "-C", root, "config", "user.name"], capture_output=True, text=True, timeout=3)
+        return p.stdout.strip()
+    except (OSError, subprocess.TimeoutExpired):
+        return ""
+
+
+def session_cache(store, sid):
+    safe = re.sub(r"[^A-Za-z0-9_-]", "", sid or "none")[:64] or "none"
+    path = os.path.join(store.dir, "sessions", safe + ".json")
+    try:
+        with open(path) as f:
+            data = json.load(f)
+    except (OSError, ValueError):
+        data = {"injected": []}
+    return path, data
+
+
+def save_cache(path, data):
+    os.makedirs(os.path.dirname(path), exist_ok=True)
+    tmp = path + ".tmp"
+    with open(tmp, "w") as f:
+        json.dump(data, f)
+    os.replace(tmp, path)
+
+
+def scoped_for_paths(store, state, sid, paths):
+    """Live scoped rules matching any of the paths, each delivered at most once per session."""
+    if not paths:
+        return []
+    path, cache = session_cache(store, sid)
+    out = []
+    for r in state.get("rules", {}).values():
+        if r.get("status") not in rules.LIVE or not r.get("scope", {}).get("paths"):
+            continue
+        if r["id"] in cache["injected"] or r["source"]["kind"] == "existing_instruction":
+            continue
+        if any(rules.scope_matches(r, p) for p in paths):
+            out.append(r)
+            cache["injected"].append(r["id"])
+    if out:
+        save_cache(path, cache)
+    return out
+
+
+def paths_in(text, root):
+    out = []
+    for m in _PATHISH.findall(text or ""):
+        rel = guards.rel_path(root, m.strip("'\"`.,;:()"))
+        if rel and rel not in out:
+            out.append(rel)
+    return out[:30]
+
+
+def block_reason(rule, action):
+    src = rule.get("source", {})
+    who = project._KIND_LABEL.get(src.get("kind"), "developer")
+    if src.get("author"):
+        who = "%s (%s)" % (src["author"], who)
+    alt = (rule.get("guard") or {}).get("alternative")
+    parts = ["ProjectDNA blocked %s." % action,
+             "Rule: %s" % project._sentence(rule["instruction"]),
+             "Why: %s" % (project._sentence(rule.get("rationale")) or "not stated."),
+             "Source: %s, %s." % (who, (src.get("at") or "")[:10])]
+    if alt:
+        parts.append("Instead: %s" % project._sentence(alt))
+    parts.append("If the developer has changed this decision, ask them to say so; the rule will then be replaced.")
+    return redact(" ".join(parts))
+
+
+# ---------------------------------------------------------------- events
+def on_user_prompt(data, store):
+    prompt = data.get("prompt") or ""
+    sid = data.get("session_id") or ""
+    root = store.root
+    notes = []
+    if prompt.strip() and not prompt.lstrip().startswith("/"):
+        state = store.load_state()
+        excerpt = learn.last_assistant_text(data.get("transcript_path"))
+        result = learn.call_model(learn.build_prompt(prompt, excerpt, state))
+        if result is None:
+            store.queue_add({"id": learn.candidate_id(sid, prompt), "session": sid, "prompt": redact(prompt[:4000]),
+                             "excerpt": excerpt, "at": rules.today()})
+        else:
+            notes = learn.apply(store, state, result, session=sid, author=git_author(root))
+    state = store.load_state()
+    scoped = scoped_for_paths(store, state, sid, paths_in(prompt, root))
+    lines = []
+    if notes:
+        lines.append("ProjectDNA updated the project memory:")
+        lines += ["- " + n for n in notes]
+    if scoped:
+        lines.append("ProjectDNA rules for the paths in this task:")
+        lines += [project.render_rule(r) for r in scoped]
+    emit("UserPromptSubmit", "\n".join(lines) if lines else None)
+
+
+def _violation(store, rule, sid, action, event):
+    """Apply advisory/enforce policy. Returns (deny_reason, context)."""
+    g = rule["guard"]
+    if g["mode"] == "enforce":
+        store.commit([{"type": "violation_blocked", "rule_id": rule["id"], "session": sid,
+                       "data": {"action": redact(action[:200])}}])
+        return block_reason(rule, action), None
+    if rule["stats"]["attempts"] >= 1:  # second attempt: escalate and block
+        store.commit([{"type": "guard_escalated", "rule_id": rule["id"], "session": sid,
+                       "data": {"reason": "broken again after a reminder"}},
+                      {"type": "violation_blocked", "rule_id": rule["id"], "session": sid,
+                       "data": {"action": redact(action[:200])}}])
+        rule = store.load_state()["rules"][rule["id"]]
+        return block_reason(rule, action), None
+    store.commit([{"type": "violation_attempted", "rule_id": rule["id"], "session": sid,
+                   "data": {"action": redact(action[:200])}}])
+    return None, ("ProjectDNA reminder: this goes against a project rule. %s Next time it will be blocked."
+                  % project.render_rule(rule)[2:])
+
+
+def on_pre_tool(data, store):
+    if not os.path.exists(store.state_path):
+        return
+    tool = data.get("tool_name") or ""
+    ti = data.get("tool_input") or {}
+    sid = data.get("session_id") or ""
+    state = store.load_state()
+    active = [r for r in state.get("rules", {}).values() if r.get("status") == "active" and r.get("guard")]
+    context = []
+    if tool == "Bash":
+        cmd = ti.get("command") or ""
+        for r in active:
+            if r["guard"]["type"] == "command" and guards.matches(r["guard"], cmd=cmd):
+                deny, ctx = _violation(store, r, sid, "`%s`" % cmd.strip()[:200], "Bash")
+                if deny:
+                    return emit("PreToolUse", deny=deny)
+                context.append(ctx)
+        scoped = scoped_for_paths(store, state, sid, paths_in(cmd, store.root))
+        context += [project.render_rule(r) for r in scoped]
+    elif tool in EDIT_TOOLS:
+        rel = guards.rel_path(store.root, ti.get("file_path") or ti.get("notebook_path") or "")
+        for r in active:
+            if r["guard"]["type"] == "path_protect" and guards.matches(r["guard"], rel=rel):
+                deny, ctx = _violation(store, r, sid, "editing %s" % rel, tool)
+                if deny:
+                    return emit("PreToolUse", deny=deny)
+                context.append(ctx)
+    emit("PreToolUse", "\n".join(context) if context else None)
+
+
+def on_session_start(data, store):
+    notes = []
+    items = store.queue_take() if os.path.exists(store.queue_path) else []
+    for it in items:
+        state = store.load_state()
+        result = learn.call_model(learn.build_prompt(it.get("prompt", ""), it.get("excerpt", ""), state))
+        if result is None:
+            store.queue_add(it)
+            continue
+        notes += learn.apply(store, state, result, session=it.get("session", ""), author=git_author(store.root),
+                             at=it.get("at"))
+    if os.path.exists(store.dir):
+        store.commit([])  # re-project and heal
+    if notes:
+        emit("SessionStart", "ProjectDNA (from earlier messages):\n" + "\n".join("- " + n for n in notes))
+
+
+HANDLERS = {"UserPromptSubmit": on_user_prompt, "PreToolUse": on_pre_tool, "SessionStart": on_session_start}
+
+
+def main():
+    if os.environ.get("PROJECTDNA_CHILD") == "1":
+        return
+    event = sys.argv[1] if len(sys.argv) > 1 else ""
+    try:
+        data = json.loads(sys.stdin.read() or "{}")
+    except ValueError:
+        return
+    handler = HANDLERS.get(event or data.get("hook_event_name"))
+    if not handler:
+        return
+    store = Store(project_root(data))
+    try:
+        handler(data, store)
+    except Exception as e:  # never break the session; log a sanitized trace
+        try:
+            store.ensure()
+            with open(os.path.join(store.dir, "errors.log"), "a") as f:
+                f.write(redact("%s %s: %s\n%s\n" % (rules.now_iso(), event, e, traceback.format_exc()[-1500:])))
+        except Exception:
+            pass
+
+
+if __name__ == "__main__":
+    main()
+    sys.exit(0)
