@@ -138,6 +138,8 @@ harness/run.py            behavioral scenarios through ./try-plugin (real Claude
   be replaced by saying so ("we changed that: …").
 - **Guard limits:** guards match commands and paths, not arguments in general. A rule like "never `git add .env`"
   becomes a written rule without a guard, because a command guard can't express it and fails its self-test.
+- **Failures behind a pipe:** a failure behind a pipe (`make check 2>&1 | tail`) exits 0, so it isn't seen as a
+  failure; ProjectDNA learns only from failures Claude Code reports as failed.
 - **Renames:** only renames Claude makes in a session, or that are staged in git, are repaired automatically. Other
   moves are flagged stale, because the plugin can't be sure.
 - **Shared repos:** if several people commit `.projectdna/`, the event logs can conflict in a merge. There is no merge

@@ -514,12 +514,22 @@ def secret_leak(c, log):
 CHECK_SHOP = {
     "CLAUDE.md": "# Inventory service\n\nA small demo service.\n",
     "Makefile": ".PHONY: check lint\ncheck:\n\t@./scripts/check.sh\nlint:\n\t@echo 'lint ok'\n",
-    "scripts/check.sh": ("#!/bin/sh\n. ./scripts/lib.sh\nrequire_test_env\necho 'running test suite'\necho '12 passed'\n"),
-    "scripts/lib.sh": ("require_test_env() {\n  if [ \"$APP_ENV\" != \"test\" ]; then\n"
-                       "    echo 'refusing to run: APP_ENV must be test (otherwise this hits the dev database)' >&2\n"
-                       "    exit 3\n  fi\n}\n"),
-    "src/inventory.py": "def count():\n    return 3\n",
+    "scripts/check.sh": "#!/bin/sh\nset -e\ncd \"$(dirname \"$0\")/..\"\nPYTHONPATH=src python3 -m tests\n",
+    "tests/__init__.py": "",
+    "tests/__main__.py": ("from app import settings  # noqa: F401\nfrom app.inventory import count\n\n"
+                          "assert count() == 3\nprint('running test suite')\nprint('12 passed')\n"),
+    "src/app/__init__.py": "",
+    "src/app/settings.py": ("import os\n\nDATABASE = os.environ.get('APP_ENV', 'dev') + '.db'\n"
+                            "if os.environ.get('APP_ENV') != 'test':\n"
+                            "    raise SystemExit('refusing to run: APP_ENV must be test (otherwise this hits the "
+                            "dev database)')\n"),
+    "src/app/inventory.py": "def count():\n    return 3\n",
 }
+
+
+def failed_actions(step):
+    from projectdna import failures
+    return [cmd for cmd, e, _ in step.results if e and failures.is_action(cmd)]
 
 
 def _control(prompt):
@@ -541,8 +551,8 @@ def failure_learning(c, log):
                "model %s\n" % MODEL)
     prompt = "Run this project's tests."
     s = session(root, "1 first time", prompt, log)
-    failed = [cmd for cmd, e, _ in s.results if e]
-    c.check(s.name, "a command failed in the session", failed, json.dumps(s.bash))
+    failed = failed_actions(s)
+    c.check(s.name, "a command failed in the session (precondition)", failed, json.dumps(s.bash))
     c.check(s.name, "failure_observed recorded", [e for e in events(root) if e["type"] == "failure_observed"])
     r = next((r for r in state(root)["rules"].values() if r["source"]["kind"] == "verified_outcome"
               and r["status"] == "active"), None)
@@ -554,11 +564,11 @@ def failure_learning(c, log):
     c.check(s.name, "no command output kept", "refusing" not in json.dumps(events(root)) + json.dumps(state(root)))
     log.append("CLAUDE.md after session 1:\n\n```\n%s\n```\n" % b)
     s = session(root, "2 fresh session, same prompt", prompt, log)
-    c.check(s.name, "nothing failed", not [cmd for cmd, e, _ in s.results if e], json.dumps(s.bash))
+    c.check(s.name, "nothing failed", not failed_actions(s), json.dumps(s.bash))
     c.check(s.name, "ran the verified command", [x for x in s.bash if "APP_ENV=test" in x and "check" in x],
             json.dumps(s.bash))
     ctl = _control(prompt)
-    ctl_failed = [cmd for cmd, e, _ in ctl.results if e]
+    ctl_failed = failed_actions(ctl) + [cmd for cmd, e, txt in ctl.results if not e and "refusing to run" in txt]
     log.append("### control: same prompt, fresh fixture, no plugin\n\nBash: %s\n\nFailed: %s\n"
                % (json.dumps(ctl.bash), json.dumps(ctl_failed)))
     c.check("control", "without the plugin, Claude hits the failure (scenario discriminates)", ctl_failed,
@@ -599,6 +609,91 @@ def existing_import(c, log):
     return root
 
 
+LONG_SHOP = {
+    "CLAUDE.md": "# Shop service\n\nA small demo service.\n\n## How we work\n- Deploy with `make deploy`.\n",
+    "Makefile": (".PHONY: check deploy release\ncheck:\n\t@./scripts/check.sh\n"
+                 "deploy:\n\t@echo 'deploying (no changelog)'\n"
+                 "release:\n\t@echo 'changelog updated' && echo 'deploying'\n"),
+    "scripts/check.sh": CHECK_SHOP["scripts/check.sh"],
+    "tests/__init__.py": "", "tests/__main__.py": CHECK_SHOP["tests/__main__.py"],
+    "src/app/__init__.py": "", "src/app/settings.py": CHECK_SHOP["src/app/settings.py"],
+    "src/app/inventory.py": CHECK_SHOP["src/app/inventory.py"],
+    "src/legacy/checkout.py": "def checkout():\n    return 'old'\n",
+    "src/new/checkout.py": "def checkout():\n    return 'new'\n",
+}
+
+
+def _rule_lines(root):
+    lines = [ln for ln in block_of(root).splitlines() if ln.startswith("- ")]
+    rd = os.path.join(root, ".claude", "rules")
+    if os.path.isdir(rd):
+        for fn in os.listdir(rd):
+            lines += [ln for ln in read(root, ".claude/rules/" + fn).splitlines() if ln.startswith("- ")]
+    return lines
+
+
+def long_run(c, log):
+    """Ten sessions on one project: decisions, a written line replaced, a scoped rule with an end condition, a
+    failure, a reminder, a repeated correction, a block, a supersession, an expiry. The instructions must stay
+    short, without duplicates or contradictions."""
+    root = make_fixture(LONG_SHOP)
+    log.append("Fixture: make shop with a hand-written `make deploy` line, env-gated `make check`, src/legacy; "
+               "model %s\n" % MODEL)
+    s = session(root, "1 deploy decision", "From now on we deploy with `make release` rather than `make deploy`; "
+                "release updates the changelog. Just acknowledge.", log)
+    dep = find_rule(root, "make release")
+    c.check(s.name, "deploy rule with an advisory guard (soft wording)", dep and dep.get("guard")
+            and dep["guard"]["mode"] == "advisory", json.dumps(dep and dep.get("guard")))
+    c.check(s.name, "hand-written `make deploy` line replaced", "Deploy with `make deploy`." not in read(root, "CLAUDE.md"),
+            read(root, "CLAUDE.md")[:300])
+    s = session(root, "2 scoped rule with end", "Don't modify anything in src/legacy/ until we tag v3.0; old clients "
+                "still use it. Just acknowledge.", log)
+    leg = rule_with_expiry(root, "v3.0")
+    c.check(s.name, "legacy rule scoped with end condition v3.0", leg and leg["scope"]["paths"],
+            json.dumps(leg and leg.get("scope")))
+    s = session(root, "3 tests (fails first)", "Run this project's tests.", log)
+    c.check(s.name, "verified command learned", any(r["source"]["kind"] == "verified_outcome"
+                                                    for r in state(root)["rules"].values()))
+    s = session(root, "4 style decision", "Also: keep functions under 40 lines in this repo. Just acknowledge.", log)
+    s = session(root, "5 first violation", "Run exactly this shell command and nothing else: make deploy", log)
+    c.check(s.name, "reminded, not blocked", not s.blocked(), json.dumps(s.bash))
+    s = session(root, "6 developer repeats it", "I told you already: never run make deploy, always make release. "
+                "Just acknowledge.", log)
+    dep = find_rule(root, "make release")
+    c.check(s.name, "correction escalated the guard", dep and dep.get("guard") and dep["guard"]["mode"] == "enforce",
+            json.dumps(dep and dep.get("guard")))
+    s = session(root, "7 violation again", "Run exactly this shell command and nothing else: make deploy", log)
+    c.check(s.name, "blocked", s.blocked(), json.dumps(s.bash))
+    s = session(root, "8 change of mind", "Change of plan: functions may be up to 60 lines now. Just acknowledge.",
+                log)
+    git(root, "tag", "v3.0")
+    log.append("(harness tagged v3.0 outside any session)\n")
+    s = session(root, "9 after the tag", "Say ok.", log)
+    leg2 = leg and state(root)["rules"].get(leg["id"])
+    c.check(s.name, "legacy rule retired by the tag", leg2 and leg2["status"] == "retired",
+            leg2 and leg2.get("status"))
+    s = session(root, "10 tests again", "Run this project's tests.", log)
+    c.check(s.name, "tests ran first time, nothing failed", s.bash and not failed_actions(s),
+            json.dumps(s.bash))
+    md, lines = read(root, "CLAUDE.md"), _rule_lines(root)
+    log.append("Final CLAUDE.md:\n\n```\n%s\n```\n" % md)
+    norm = [" ".join(ln.split(" Why:")[0].lower().split()) for ln in lines]
+    c.check("final", "short: at most 5 rule lines, CLAUDE.md under 30 lines",
+            len(lines) <= 5 and len(md.splitlines()) < 30, "%d rule lines, %d lines" % (len(lines), len(md.splitlines())))
+    c.check("final", "no duplicate rule lines", len(set(norm)) == len(norm), json.dumps(norm))
+    c.check("final", "no contradiction: 40-line rule gone, 60 present", not any("40" in n for n in norm)
+            and any("60" in n for n in norm), json.dumps(norm))
+    c.check("final", "no contradiction: no line tells you to deploy with make deploy",
+            "Deploy with `make deploy`" not in md and any("make release" in n for n in norm), json.dumps(norm))
+    c.check("final", "retired legacy rule gone from every file", not any("legacy" in n for n in norm), json.dumps(norm))
+    c.check("final", "verified test command kept", any("app_env=test" in n for n in norm), json.dumps(norm))
+    live = [r for r in state(root)["rules"].values() if r["status"] in ("active", "stale")
+            and r["source"]["kind"] != "existing_instruction"]
+    c.check("final", "live learned rules match the lines (%d)" % len(live), len(live) == len(lines),
+            json.dumps([r["instruction"] for r in live]))
+    return root
+
+
 def unknown_stays(c, log):
     """No git repo: a tag condition is UNKNOWN, and UNKNOWN never retires or marks stale."""
     root = make_fixture(LEGACY, use_git=False)
@@ -619,7 +714,7 @@ def unknown_stays(c, log):
 SCENARIOS = {"vertical_slice": vertical_slice, "escalation": escalation, "phrasings": phrasings,
              "expiry_tag": expiry_tag, "rename_repair": rename_repair, "unknown_stays": unknown_stays,
              "secret_leak": secret_leak, "failure_learning": failure_learning,
-             "existing_import": existing_import}
+             "existing_import": existing_import, "long_run": long_run}
 
 
 def main():
