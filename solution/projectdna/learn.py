@@ -8,7 +8,7 @@ import json
 import os
 import subprocess
 
-from . import guards, rules
+from . import conditions, existing, guards, rules
 from .sanitize import redact
 
 MODEL = os.environ.get("PROJECTDNA_MODEL", "sonnet")
@@ -79,6 +79,9 @@ Ops:
 - duplicate: the message restates an existing rule with the same meaning (target_id). is_correction = true when the
   developer is repeating it because the assistant broke it or is about to.
 - none: nothing to record.
+Existing rules marked "existing project file" are lines the developer already wrote in CLAUDE.md or .claude/rules.
+Treat them like any other rule: a restatement is a duplicate of it, a change is a supersede of it (target_id = its
+id), an end is a retire of it. Never add a rule that contradicts one of them: supersede it.
 
 Fields:
 - author_kind: explicit_user if the developer stated it; accepted_proposal if they accepted something the
@@ -236,6 +239,14 @@ def apply(store, state, result, session="", author="", at=None, said=""):
             continue
         if op == "retire" and target:
             if target["source"]["kind"] == "existing_instruction":
+                removed = existing.remove_line(store.root, target)
+                if removed:
+                    evs.append({"type": "rule_retired", "rule_id": target["id"], "session": session,
+                                "data": {"reason": redact((cand.get("rationale") or "the developer ended it")[:200]),
+                                         "removed_line": redact(removed), "file": target["written"]["file"]}})
+                    notes.append("Removed from %s (the developer ended it): %s"
+                                 % (target["written"]["file"], target["instruction"]))
+                    continue
                 notes.append("The developer ended a rule written in %s; that file is theirs, so update it there: %s"
                              % (target["source"].get("origin") or "a project file", target["instruction"]))
                 continue
@@ -255,6 +266,9 @@ def apply(store, state, result, session="", author="", at=None, said=""):
         rule = rules.make_rule(d)
         if not rule:
             continue
+        # Evidence must hold when the rule is made: a fact that is already false (a lockfile not yet generated)
+        # was never true, so it can't later "go stale". Unknown is kept.
+        rule["evidence"] = [a for a in rule["evidence"] if conditions.evaluate(a, store.root) is not False]
         g = _guard_from(cand)
         if g:
             fails = guards.self_test(g)
@@ -264,7 +278,17 @@ def apply(store, state, result, session="", author="", at=None, said=""):
             elif cand.get("enforce_immediately") and kind == "explicit_user":
                 g["mode"] = "enforce"
         rule["guard"] = g
-        if op == "supersede" and target and target["source"]["kind"] != "existing_instruction":
+        removed = None
+        if op == "supersede" and target and target["source"]["kind"] == "existing_instruction":
+            removed = existing.remove_line(store.root, target)
+        if op == "supersede" and target and removed:
+            evs.append({"type": "rule_added", "rule_id": rule["id"], "session": session, "data": {"rule": rule}})
+            evs.append({"type": "rule_superseded", "rule_id": target["id"], "session": session,
+                        "data": {"new_id": rule["id"], "removed_line": redact(removed),
+                                 "file": target["written"]["file"]}})
+            notes.append("Replaced the line in %s: \"%s\" -> \"%s\" (now kept in the ProjectDNA block)"
+                         % (target["written"]["file"], target["instruction"], rule["instruction"]))
+        elif op == "supersede" and target and target["source"]["kind"] != "existing_instruction":
             evs.append({"type": "rule_added", "rule_id": rule["id"], "session": session, "data": {"rule": rule}})
             evs.append({"type": "rule_superseded", "rule_id": target["id"], "session": session,
                         "data": {"new_id": rule["id"]}})

@@ -95,6 +95,15 @@ class TestApply(unittest.TestCase):
         self.assertEqual(learn.grounded_reason({"rationale": "", "reason_quote": "npm is slow"}, said), "")
         self.assertEqual(learn.grounded_reason({"rationale": "given", "reason_quote": "x"}, said), "given")
 
+    def test_evidence_false_at_creation_is_dropped(self):
+        with TempProject() as root:
+            open(os.path.join(root, "package.json"), "w").write("{}")
+            st = Store(root)
+            learn.apply(st, st.load_state(), add_cand(guard=None, evidence=[
+                {"type": "file_exists", "path": "pnpm-lock.yaml"}, {"type": "file_exists", "path": "package.json"}]))
+            r = list(st.load_state()["rules"].values())[0]
+            self.assertEqual(r["evidence"], [{"type": "file_exists", "path": "package.json"}])
+
     def test_unknown_target_and_junk_ignored(self):
         with TempProject() as root:
             st = Store(root)

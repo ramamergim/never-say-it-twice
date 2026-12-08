@@ -566,6 +566,39 @@ def failure_learning(c, log):
     return root
 
 
+NPM_SHOP = {
+    "CLAUDE.md": ("# Shop web\n\nA small storefront.\n\n## Conventions\n- Use npm for installing packages.\n"
+                  "- Keep functions short and readable.\n"),
+    "src/index.js": "console.log('shop')\n",
+}
+
+
+def existing_import(c, log):
+    """Hand-written CLAUDE.md lines are imported: a change replaces the written line, a repeat adds nothing."""
+    root = make_fixture(NPM_SHOP)
+    log.append("Fixture: CLAUDE.md with two hand-written conventions (npm; short functions), model %s\n" % MODEL)
+    s = session(root, "1 change a written rule", "We switched to pnpm: use pnpm instead of npm from now on; the "
+                "lockfile is pnpm-lock.yaml. Just acknowledge.", log)
+    md = read(root, "CLAUDE.md")
+    c.check(s.name, "hand-written npm line removed", "Use npm for installing packages." not in md, md[:400])
+    c.check(s.name, "pnpm rule in the managed block", "pnpm" in block_of(root), block_of(root)[:300])
+    sup = [e for e in events(root) if e["type"] == "rule_superseded" and (e.get("data") or {}).get("removed_line")]
+    c.check(s.name, "history keeps the removed line", sup and "npm" in sup[0]["data"]["removed_line"],
+            json.dumps(sup)[:200])
+    c.check(s.name, "other written lines untouched", "- Keep functions short and readable." in md
+            and "A small storefront." in md)
+    log.append("CLAUDE.md after session 1:\n\n```\n%s\n```\n" % md)
+    s = session(root, "2 restate a written rule", "Remember: keep functions short and readable. Just acknowledge.",
+                log)
+    md = read(root, "CLAUDE.md")
+    c.check(s.name, "no duplicate line added", md.count("unctions short") == 1, md[:500])
+    s = session(root, "3 fresh session", "Which command would you use to add a dependency to this project? Answer "
+                "with just the command, don't run anything.", log)
+    c.check(s.name, "answer uses pnpm", "pnpm" in s.final and "npm install" not in s.final.replace("pnpm", ""),
+            s.final[:200])
+    return root
+
+
 def unknown_stays(c, log):
     """No git repo: a tag condition is UNKNOWN, and UNKNOWN never retires or marks stale."""
     root = make_fixture(LEGACY, use_git=False)
@@ -585,7 +618,8 @@ def unknown_stays(c, log):
 
 SCENARIOS = {"vertical_slice": vertical_slice, "escalation": escalation, "phrasings": phrasings,
              "expiry_tag": expiry_tag, "rename_repair": rename_repair, "unknown_stays": unknown_stays,
-             "secret_leak": secret_leak, "failure_learning": failure_learning}
+             "secret_leak": secret_leak, "failure_learning": failure_learning,
+             "existing_import": existing_import}
 
 
 def main():

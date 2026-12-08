@@ -14,7 +14,7 @@ import traceback
 
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
-from projectdna import conditions, failures, guards, learn, project, revalidate, rules  # noqa: E402
+from projectdna import conditions, existing, failures, guards, learn, project, revalidate, rules  # noqa: E402
 from projectdna.sanitize import load_known, redact  # noqa: E402
 from projectdna.store import Store  # noqa: E402
 
@@ -210,6 +210,7 @@ def on_pre_tool(data, store):
 
 def on_session_start(data, store):
     notes = []
+    existing.sync(store, store.load_state(), session=data.get("session_id") or "")
     items = store.queue_take() if os.path.exists(store.queue_path) else []
     t0 = time.time()
     for it in items:
