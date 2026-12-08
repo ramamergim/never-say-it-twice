@@ -25,7 +25,7 @@ and the `claude` CLI, logged in. It needs no setup: it starts learning from the 
 | Know when a rule stops applying | A rule can carry an end condition (a git tag like `v2.4*` exists, a file appears or goes, a date passes) and evidence (the script it names exists, the `package.json` field still matches). Conditions are checked at session start, after every command or edit that touches what they depend on (a reverse dependency index, so only affected rules are re-checked), and again before a block fires. A met condition retires the rule. If the result is *unknown* (no git, no manifest), nothing changes. |
 | …and when the code moved | If Claude renames a file a rule refers to (`mv` / `git mv`, or a rename staged in git), the rule's path is **repaired** to the new one, with a revision event that keeps the old text. If a file is deleted, or the change wasn't seen happening, the rule is kept but flagged `[STALE: scripts/test.sh no longer exists. Check with the developer…]`. When the evidence comes back, the flag is removed. |
 | Apply a rule only where it belongs | Rules about a folder go into `.claude/rules/projectdna-<scope>.md` with `paths:` frontmatter, so Claude Code loads them only when a matching file is touched. Because a Bash command or a prompt doesn't load those files, ProjectDNA also injects the matching scoped rules just in time, once per session, when a prompt or command names a path in scope. Rules for the whole repo go into a managed block in `CLAUDE.md`. |
-| Learn from what went wrong | *(in progress: see Roadmap)* |
+| Learn from what went wrong | When a command fails and a related one works soon after in the same session (`make check` fails, `APP_ENV=test make check` works), that becomes a verified rule under "Verified commands" in `CLAUDE.md`: "Run `APP_ENV=test make check`, not `make check`". It is deterministic, with no model call. Only the two commands (sanitized) and a failure class ("missing target", "command not found", "exit code 3") are kept, never the output. Commands that only look around (`ls`, `cat`, `git status`) never count as the fix. A success piped into `tail` doesn't count, because the exit status could be tail's. Evidence is attached (the script file or make/npm target), so a rename repairs the rule and a deletion flags it. If the verified command later fails too, the new fix supersedes it. |
 | Keep the instructions clean | State is rebuilt from an event log, and the files are re-rendered from state; nothing is appended blindly. A changed decision **supersedes** the old rule (the old line disappears, the new one names it in history). A repeat is recognized as a duplicate, not added twice. The reason is said once: the instruction states the rule, `Why:` states the reason. |
 | Stop a rule being broken again | Rules about a command or a path get a declarative guard (for example: executable `npm`, subcommands `install,i,add`; or the globs `src/legacy/**`). Guards are self-tested on examples before they are installed and start in advisory mode. The first violation gets a reminder; the second is blocked with the rule, the reason, the source and the alternative. Saying a rule again as a correction also escalates its guard. The matcher handles `sudo`, `env X=1`, `cd x &&`, `sh -c '…'`, flag clusters (`-fu`) and `--flag=value`, and it doesn't confuse `pnpm` with `npm` or `--force-with-lease` with `--force`. |
 
@@ -101,7 +101,8 @@ harness/run.py            behavioral scenarios through ./try-plugin (real Claude
 - **Hooks:**
   - `UserPromptSubmit` learns from the prompt and injects scoped rules for the paths it names.
   - `PreToolUse` checks guards (remind, then block) and injects scoped rules for paths in Bash commands.
-  - `PostToolUse` / `PostToolUseFailure` propagate repository changes to the rules that depend on them.
+  - `PostToolUse` / `PostToolUseFailure` learn from failure → fix pairs, and propagate repository changes to the
+    rules that depend on them.
   - `SessionStart` drains the queue, re-checks every rule, re-renders the files and reports what changed since last
     time.
 - **Concurrency:** writes go through a lock directory (a stale lock is broken after 15 s) and atomic renames.
@@ -125,6 +126,8 @@ harness/run.py            behavioral scenarios through ./try-plugin (real Claude
     the flag.
   - `unknown_stays`: no git, so the condition is unknown and the rule stays.
   - `secret_leak`: planted credentials; zero may be found anywhere.
+  - `failure_learning`: a failing command, then the fix; a fresh session runs the fix first time. A no-plugin
+    control run checks that the scenario really discriminates.
 
 ## Limitations
 

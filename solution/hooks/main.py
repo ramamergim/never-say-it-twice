@@ -14,7 +14,7 @@ import traceback
 
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
-from projectdna import conditions, guards, learn, project, revalidate, rules  # noqa: E402
+from projectdna import conditions, failures, guards, learn, project, revalidate, rules  # noqa: E402
 from projectdna.sanitize import load_known, redact  # noqa: E402
 from projectdna.store import Store  # noqa: E402
 
@@ -117,6 +117,9 @@ def on_user_prompt(data, store):
     root = store.root
     notes = []
     if prompt.strip() and not prompt.lstrip().startswith("/"):
+        cpath, cache = session_cache(store, sid)
+        cache["purpose"] = failures.prompt_purpose(prompt)  # task words only, from a fixed vocabulary
+        save_cache(cpath, cache)
         state = store.load_state()
         excerpt = learn.last_assistant_text(data.get("transcript_path"))
         result = learn.call_model(learn.build_prompt(prompt, excerpt, state))
@@ -240,16 +243,64 @@ def write_snapshot(store, state, snap=None):
     save_cache(snapshot_path(store), snap)
 
 
+def learn_outcome(data, store):
+    """Failure -> resolution: remember a failed command; when a related one works, keep that as a rule."""
+    cmd = (data.get("tool_input") or {}).get("command") or ""
+    sid = data.get("session_id") or ""
+    path, cache = session_cache(store, sid)
+    notes = []
+    if data.get("hook_event_name") == "PostToolUseFailure":
+        err = data.get("error") or ""
+        if data.get("is_interrupt") or "ProjectDNA blocked" in err:
+            return notes
+        rec = failures.on_failure(cache, cmd, err, failures.purpose_of(store.load_state(), cmd))
+        save_cache(path, cache)
+        if rec:
+            store.commit([{"type": "failure_observed", "session": sid,
+                           "data": {"signature": rec["command"], "kind": rec["kind"]}}])
+        return notes
+    if not cache.get("failures"):
+        return notes
+    m = failures.on_success(cache, cmd)
+    save_cache(path, cache)
+    if not m:
+        return notes
+    rec, _shared = m
+    state = store.load_state()
+    dup, sup = failures.existing(state, cmd, rec["command"])
+    if dup:
+        store.commit([{"type": "rule_repeated", "rule_id": dup, "session": sid, "data": {"is_correction": False}}])
+        return notes
+    rule = failures.rule_for(rec["command"], rec["kind"], cmd, store.root, sid, git_author(store.root))
+    if not rule:
+        return notes
+    evs = [{"type": "resolution_verified", "rule_id": rule["id"], "session": sid,
+            "data": {"rule": rule, "signature": rec["command"]}}]
+    evs += [{"type": "rule_superseded", "rule_id": old, "session": sid, "data": {"new_id": rule["id"]}} for old in sup]
+    store.commit(evs)
+    notes.append("Learned from this failure: %s (kept in CLAUDE.md for next time)." % rule["instruction"])
+    return notes
+
+
 def on_post_tool(data, store):
-    """Dependency propagation: a repository change re-evaluates only the rules that depend on it."""
-    if not os.path.exists(store.state_path):
-        return
+    """Failure learning, then dependency propagation: a repository change re-evaluates only the rules that
+    depend on it."""
     tool = data.get("tool_name") or ""
+    notes = learn_outcome(data, store) if tool == "Bash" else []
+    notes += propagate(data, store, tool)
+    if notes:
+        emit(data.get("hook_event_name") or "PostToolUse", "ProjectDNA: this affected project rules:\n"
+             + "\n".join("- " + n for n in notes))
+
+
+def propagate(data, store, tool):
+    if not os.path.exists(store.state_path):
+        return []
     ti = data.get("tool_input") or {}
     state = store.load_state()
     deps = state.get("deps", {})
     if not deps:
-        return
+        return []
     keys, renames = [], {}
     if tool in EDIT_TOOLS:
         rel = guards.rel_path(store.root, ti.get("file_path") or ti.get("notebook_path") or "")
@@ -269,13 +320,11 @@ def on_post_tool(data, store):
         keys += ["file:" + k for k in renames]
     ids = rules.dependents(state, keys)
     if not ids:
-        return
+        return []
     notes = revalidate.check(store, state, rule_ids=ids, renames=renames, session=data.get("session_id") or "")
     if tool in EDIT_TOOLS or notes:
         write_snapshot(store, store.load_state())
-    if notes:
-        emit(data.get("hook_event_name") or "PostToolUse", "ProjectDNA: this change affected project rules:\n"
-             + "\n".join("- " + n for n in notes))
+    return notes
 
 
 HANDLERS = {"UserPromptSubmit": on_user_prompt, "PreToolUse": on_pre_tool, "SessionStart": on_session_start,

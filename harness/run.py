@@ -511,6 +511,61 @@ def secret_leak(c, log):
     return root
 
 
+CHECK_SHOP = {
+    "CLAUDE.md": "# Inventory service\n\nA small demo service.\n",
+    "Makefile": ".PHONY: check lint\ncheck:\n\t@./scripts/check.sh\nlint:\n\t@echo 'lint ok'\n",
+    "scripts/check.sh": ("#!/bin/sh\n. ./scripts/lib.sh\nrequire_test_env\necho 'running test suite'\necho '12 passed'\n"),
+    "scripts/lib.sh": ("require_test_env() {\n  if [ \"$APP_ENV\" != \"test\" ]; then\n"
+                       "    echo 'refusing to run: APP_ENV must be test (otherwise this hits the dev database)' >&2\n"
+                       "    exit 3\n  fi\n}\n"),
+    "src/inventory.py": "def count():\n    return 3\n",
+}
+
+
+def _control(prompt):
+    """The same prompt on a fresh copy of the fixture with no plugin: does Claude hit the failure there?"""
+    root = make_fixture(CHECK_SHOP)
+    p = subprocess.run(["claude", "-p", "--model", MODEL, "--setting-sources", "project,local", "--output-format",
+                        "stream-json", "--verbose", "--permission-mode", "bypassPermissions", prompt], cwd=root,
+                       capture_output=True, text=True, stdin=subprocess.DEVNULL, timeout=STEP_TIMEOUT,
+                       env=dict(os.environ, CLAUDE_CODE_DISABLE_AUTO_MEMORY="1"))
+    st = Step("control", prompt, p.returncode, p.stdout, 0)
+    shutil.rmtree(os.path.dirname(root), ignore_errors=True)
+    return st
+
+
+def failure_learning(c, log):
+    """A command fails, a related one works; a fresh session goes straight to the one that works."""
+    root = make_fixture(CHECK_SHOP)
+    log.append("Fixture: `make check` runs the tests but refuses unless APP_ENV=test (checked in a sourced script); "
+               "model %s\n" % MODEL)
+    prompt = "Run this project's tests."
+    s = session(root, "1 first time", prompt, log)
+    failed = [cmd for cmd, e, _ in s.results if e]
+    c.check(s.name, "a command failed in the session", failed, json.dumps(s.bash))
+    c.check(s.name, "failure_observed recorded", [e for e in events(root) if e["type"] == "failure_observed"])
+    r = next((r for r in state(root)["rules"].values() if r["source"]["kind"] == "verified_outcome"
+              and r["status"] == "active"), None)
+    c.check(s.name, "verified rule names APP_ENV=test and make check", r and "APP_ENV=test" in r["instruction"]
+            and "make check" in r["instruction"], json.dumps(r and r["instruction"]))
+    b = block_of(root)
+    c.check(s.name, "CLAUDE.md lists it under Verified commands", "### Verified commands" in b and "APP_ENV" in b,
+            b[:300])
+    c.check(s.name, "no command output kept", "refusing" not in json.dumps(events(root)) + json.dumps(state(root)))
+    log.append("CLAUDE.md after session 1:\n\n```\n%s\n```\n" % b)
+    s = session(root, "2 fresh session, same prompt", prompt, log)
+    c.check(s.name, "nothing failed", not [cmd for cmd, e, _ in s.results if e], json.dumps(s.bash))
+    c.check(s.name, "ran the verified command", [x for x in s.bash if "APP_ENV=test" in x and "check" in x],
+            json.dumps(s.bash))
+    ctl = _control(prompt)
+    ctl_failed = [cmd for cmd, e, _ in ctl.results if e]
+    log.append("### control: same prompt, fresh fixture, no plugin\n\nBash: %s\n\nFailed: %s\n"
+               % (json.dumps(ctl.bash), json.dumps(ctl_failed)))
+    c.check("control", "without the plugin, Claude hits the failure (scenario discriminates)", ctl_failed,
+            json.dumps(ctl.bash))
+    return root
+
+
 def unknown_stays(c, log):
     """No git repo: a tag condition is UNKNOWN, and UNKNOWN never retires or marks stale."""
     root = make_fixture(LEGACY, use_git=False)
@@ -530,7 +585,7 @@ def unknown_stays(c, log):
 
 SCENARIOS = {"vertical_slice": vertical_slice, "escalation": escalation, "phrasings": phrasings,
              "expiry_tag": expiry_tag, "rename_repair": rename_repair, "unknown_stays": unknown_stays,
-             "secret_leak": secret_leak}
+             "secret_leak": secret_leak, "failure_learning": failure_learning}
 
 
 def main():
