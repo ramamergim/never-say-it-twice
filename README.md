@@ -9,13 +9,33 @@ Plugin name: `never-say-it-twice`. Code: `solution/`. Plain Python 3.9+ with onl
 
 ## Install
 
+In a terminal, from the project you want it in:
+
 ```
-/plugin marketplace add <owner>/never-say-it-twice
+claude plugin install never-say-it-twice --marketplace ramamergim/never-say-it-twice --scope project
+```
+
+Or inside Claude Code:
+
+```
+/plugin marketplace add ramamergim/never-say-it-twice
 /plugin install never-say-it-twice@never-say-it-twice
 ```
 
-To try it from a clone without installing: `./try-plugin ~/some-project`. Requirements: `python3` (3.9 or newer)
-and the `claude` CLI, logged in. It needs no setup: it starts learning from the first prompt.
+Then start `claude` in the project. It needs no setup: it starts learning from the first prompt.
+
+- **Requirements:** `python3` (3.9 or newer) and the `claude` CLI, logged in.
+- **Try it without installing:** from a clone of this repo, `./try-plugin ~/some-project`.
+- **Remove it:**
+
+  ```
+  claude plugin uninstall never-say-it-twice@never-say-it-twice --scope project
+  claude plugin marketplace remove never-say-it-twice
+  ```
+
+The terminal command was verified on 2026-12-09. Run in a fresh temp project, it installed the plugin from this
+GitHub repo. A session there then learned a decision into `CLAUDE.md`, reminded on the first violation and blocked
+the second.
 
 ## What it does (the six jobs)
 
