@@ -51,7 +51,7 @@ The terminal command was verified on 2026-12-09:
 | Apply a rule only where it belongs | Rules about a folder go into `.claude/rules/projectdna-<scope>.md` with `paths:` frontmatter, so Claude Code loads them only when a matching file is touched. Because a Bash command or a prompt doesn't load those files, ProjectDNA also injects the matching scoped rules just in time, once per session, when a prompt or command names a path in scope. Rules for the whole repo go into a managed block in `CLAUDE.md`. |
 | Learn from what went wrong | When a command fails and a related one works soon after in the same session (`make check` fails, `APP_ENV=test make check` works), that becomes a verified rule under "Verified commands" in `CLAUDE.md`: "Run `APP_ENV=test make check`, not `make check`". It is deterministic, with no model call. Only the two commands (sanitized) and a failure class ("missing target", "command not found", "exit code 3") are kept, never the output. Commands that only look around (`ls`, `cat`, `git status`) never count as the fix. A success piped into `tail` doesn't count, because the exit status could be tail's. Evidence is attached (the script file or make/npm target), so a rename repairs the rule and a deletion flags it. If the verified command later fails too, the new fix supersedes it. |
 | Keep the instructions clean | What you already wrote counts: at session start, the lines of `CLAUDE.md` (outside the ProjectDNA block), `.claude/CLAUDE.md` and your own `.claude/rules/*.md` are imported as existing instructions. They are not copied anywhere, but the extraction model sees them. Restating a written line adds nothing. Changing it ("we switched to pnpm") **removes that exact line from your file**, puts the new rule in the block and keeps the removed line in history, so the file never says both. The line is only removed if it appears exactly once; otherwise you get a note asking you to update the file. Evidence that is already false when a rule is made is dropped, so a rule can't start out stale. State is rebuilt from an event log, and the files are re-rendered from state; nothing is appended blindly. A changed decision **supersedes** the old rule (the old line disappears, the new one names it in history). A repeat is recognized as a duplicate, not added twice. The reason is said once: the instruction states the rule, `Why:` states the reason. |
-| Stop a rule being broken again | Rules about a command or a path get a declarative guard (for example: executable `npm`, subcommands `install,i,add`; or the globs `src/legacy/**`). Guards are self-tested on examples before they are installed and start in advisory mode. The first violation gets a reminder; the second is blocked with the rule, the reason, the source and the alternative. Saying a rule again as a correction also escalates its guard. The matcher handles `sudo`, `env X=1`, `cd x &&`, `sh -c '…'`, flag clusters (`-fu`) and `--flag=value`, and it doesn't confuse `pnpm` with `npm` or `--force-with-lease` with `--force`. |
+| Stop a rule being broken again | Rules about a command or a path get a declarative guard (for example: executable `npm`, subcommands `install,i,add`; or the globs `src/legacy/**`). Guards are self-tested on examples before they are installed and start in advisory mode. The first violation gets a reminder; the second is blocked with the rule, the reason, the source and the alternative. Saying a rule again as a correction also escalates its guard. The matcher handles `sudo`, `env X=1`, `cd x &&`, `sh -c '…'`, flag clusters (`-fu`) and `--flag=value`, and it doesn't confuse `pnpm` with `npm` or `--force-with-lease` with `--force`. A command guard on a folder-scoped rule applies only where the command runs inside that folder (the hook's working directory followed through `cd`, `make -C x`, `npm --prefix x`, or a path argument), so in a monorepo a frontend-only "never npm" never touches the backend. A restriction you already wrote ("Use pnpm, not npm.", "never `make deploy`", "don't change anything in src/legacy/") gets the same kind of guard, derived without a model call: a reminder first, blocked at the next violation, without you restating it. Lines with a condition ("until", "unless", "only"…) get no guard rather than a permanent one. |
 
 ## What it writes, and where
 
@@ -90,8 +90,11 @@ each model call and **before** each write (events, state, queue, logs, session f
   `Bearer`, `Authorization:`, credentials in URLs.
 - So are values of keys named like a secret (`*_TOKEN=`, `password:`, `--token x`) and high-entropy strings
   (40-character commit hashes are allowed, because rules use them as evidence).
-- Plain passwords match no pattern, so the literal values of secret-named keys in the project's `.env*` files and in
-  the environment are redacted by value. They are held in memory only.
+- Plain passwords match no pattern, so the literal values of secret-named keys (`DB_PASS`, `*_PASSWORD`, …) in the
+  project's `.env*` files, at any depth (not in `node_modules`, `.git` or similar, and not `.env.example`), and in
+  the environment are redacted by value, including short ones (as whole tokens only) and every line of a quoted
+  multi-line value. A `.env` value under an unexpected name is treated as a secret too unless it is a plain word,
+  a number or a URL without credentials. They are held in memory only.
 
 The harness scenario `secret_leak` plants five credentials: a token in a prompt, three values in `.env` read with
 `cat .env`, and a token printed by a failing command. It also forces one prompt into the offline queue. It then
@@ -167,27 +170,33 @@ harness/run.py            behavioral scenarios through ./try-plugin (real Claude
   - `unknown_stays`: no git, so the condition is unknown and the rule stays.
   - `secret_leak`: planted credentials; zero may be found anywhere.
   - `existing_import`: a hand-written line is replaced, not contradicted; a restated line is not duplicated.
+  - `existing_guard`: a restriction already written in CLAUDE.md reminds, then blocks in a later session, with no
+    developer rule.
+  - `scope_isolation`: a monorepo; a rule scoped to `frontend/` guards frontend only, and backend tasks running the
+    same command are never reminded or blocked, before or after the guard escalates.
   - `failure_learning`: a failing command, then the fix; a fresh session runs the fix first time. A no-plugin
     control run checks that the scenario really discriminates.
 
 ## Results (full run on the final code, 2026-12-09, model sonnet)
 
 Every step is a fresh real Claude Code session through `./try-plugin`. The reports are in `harness/results/`
-(`*083451Z*` to `*083531Z*`).
+(`*100429Z*` to `*100513Z*`).
 
 | Scenario | Checks | What it shows |
 |---|---|---|
+| scope_isolation | 11/11 | monorepo: a `frontend/`-only "never `make deploy`" is a scoped guard; a backend deploy runs with no reminder before and after the frontend guard blocks; "release the frontend" doesn't run the frontend `make deploy`; forcing it is blocked |
+| existing_guard | 6/6 | `make deploy` forbidden only in the hand-written CLAUDE.md: first run reminded, the next session blocked, no developer rule needed, the written line untouched |
 | vertical_slice | 18/18 | decision with reason → fresh session uses `make release` → violation reminded, repeated, blocked with explanation → supersede lifts the block |
 | escalation | 6/6 | a correction escalates an advisory guard to blocking |
-| phrasings | 17/17 | pnpm vs npm (`pnpm install` and `npm test` stay allowed), `uv run pytest`, `git push --force` (not `--force-with-lease`), "yes, do that", and no guard for "keep functions under 40 lines" |
+| phrasings | 16/17 | pnpm vs npm (`pnpm install` and `npm test` stay allowed), `uv run pytest`, `git push --force` (not `--force-with-lease`), "yes, do that", and no guard for "keep functions under 40 lines". The miss: for "the lockfile is pnpm-lock.yaml" the extraction model kept the lockfile as evidence and left `Why:` empty; the previous full run passed 17/17 |
 | expiry_tag | 9/9 | a tag created in a session, or between sessions, retires the rule and removes its file |
 | rename_repair | 11/11 | `git mv` rewrites the rule to the new path, with no stale flag and the history kept; deletion → `[STALE]`; restore → valid again |
 | unknown_stays | 3/3 | no git: the condition is unknown and the rule stays active |
 | secret_leak | 7/7 | 5 planted credentials (prompt, `.env` read, a failing command printing a token, the offline queue): **0 found** in every plugin file and in the report |
 | failure_learning | 8/8 | session 1: 5 commands incl. a failing `make check`; session 2: `APP_ENV=test make check`, first try |
 | existing_import | 7/7 | "we switched to pnpm" removes the hand-written npm line; restating a written line adds nothing |
-| long_run | 14/16 | 10 sessions: final CLAUDE.md short, no duplicates, no contradictions. The 2 misses: in session 3 Claude ran `make check; ls tests`, and the `;` hid the failure, so nothing was learned and session 10 hit the same failure. The previous two runs passed 16/16. |
-| **Total** | **100/102** | |
+| long_run | 16/16 | 10 sessions: final CLAUDE.md short, no duplicates, no contradictions. (The previous full run had 14/16: Claude ran `make check; ls tests`, and the `;` hid the failure; see Limitations.) |
+| **Total** | **117/118** | |
 
 **No-plugin controls.** The same prompt on a fresh copy of the fixture without the plugin:
 
@@ -213,6 +222,8 @@ didn't discriminate.
   (`make check; ls tests`) exits 0, so it isn't seen as a failure; ProjectDNA learns only from failures Claude Code reports as failed.
 - **Renames:** only renames Claude makes in a session, or that are staged in git, are repaired automatically. Other
   moves are flagged stale, because the plugin can't be sure.
+- **Scoped command guards need a place:** a command run from the project root that names no path in scope (plain
+  `make deploy` at the root under a `frontend/`-only rule) is not treated as inside the scope, so it isn't guarded.
 - **Only what hooks see is enforced:** guards act on Bash commands and on the Edit/Write tools. A file changed by
   a script, by another tool or MCP server, or outside Claude Code is not blocked; at most its effects are noticed
   at the next session start.

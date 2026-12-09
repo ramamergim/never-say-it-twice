@@ -10,7 +10,7 @@ import hashlib
 import os
 import re
 
-from . import conditions, project, rules
+from . import conditions, guards, project, rules
 from .sanitize import redact
 
 MAX_PER_FILE = 60
@@ -88,6 +88,50 @@ def parse(text):
     return out, scope
 
 
+# Written restrictions that name a command or a directory get a deterministic guard (no model call). It starts as
+# a reminder; the existing escalation blocks the second violation. Only plain, unconditional forms: a line with a
+# condition ("until", "unless", ...) is left without a guard rather than enforced forever.
+_COND = re.compile(r"\b(until|unless|except|before|after|when|if|only)\b", re.I)
+_CMD_FORMS = [
+    re.compile(r"\b(?:never|don'?t|do not|avoid|no)\s+(?:use|run|call|invoke)?\s*`([^`]{1,80})`", re.I),
+    re.compile(r"\binstead of\s+`([^`]{1,80})`", re.I),
+    re.compile(r"\bnot\s+`([^`]{1,80})`", re.I),
+    re.compile(r"^(?:use|run)\s+\S+(?:\s+\S+){0,3}?,?\s+(?:not|never)\s+([a-z][\w+-]*(?:\.[\w+-]+)*)\s*(?:[.;,]|$)", re.I),
+    re.compile(r"\bnever\s+(?:use|run)\s+([a-z][\w+-]*(?:\.[\w+-]+)*)\s*(?:[.;,]|$)", re.I),
+]
+_PATH_FORM = re.compile(r"\b(?:never|don'?t|do not)\s+(?:change|edit|modify|touch)\s+(?:anything\s+in\s+|files\s+in\s+)?"
+                        r"`?([\w.-]+(?:/[\w.-]+)*/)`?", re.I)
+
+
+def derive_guard(text):
+    """An advisory guard for a written restriction, or None. Self-tested like every other guard."""
+    if _COND.search(text):
+        return None
+    g = None
+    m = _PATH_FORM.search(text)
+    if m:
+        base = conditions.norm_path(m.group(1).rstrip("/"))
+        if base:
+            g = {"type": "path_protect", "config": {"globs": [base + "/**"]}}
+    if g is None:
+        for form in _CMD_FORMS:
+            m = form.search(text)
+            if not m:
+                continue
+            toks = m.group(1).strip().split()
+            if not toks or not rules._TOKEN_RE.match(toks[0]) or "/" in toks[0]:
+                continue
+            subs = [t for t in toks[1:2] if not t.startswith("-") and rules._TOKEN_RE.match(t)]
+            flags = [t for t in toks[1:] if t.startswith("-")][:2]
+            g = {"type": "command", "config": {"executable": toks[0], "subcommands": subs, "flags": flags}}
+            break
+    g = rules.validate_guard(g) if g else None
+    if not g or guards.self_test(g):
+        return None
+    g["mode"] = "advisory"
+    return g
+
+
 def rule_id(rel, text):
     return "x-" + hashlib.sha1(("%s\n%s" % (rel, " ".join(text.lower().split()))).encode()).hexdigest()[:10]
 
@@ -120,6 +164,7 @@ def sync(store, state, session=""):
             if r:
                 r["instruction"] = redact(t[:400])  # keep the written text exactly (no reason stripping)
                 r["written"] = {"file": rel}
+                r["guard"] = derive_guard(t)
                 evs.append({"type": "rule_added", "rule_id": rid, "session": session, "data": {"rule": r}})
     for rid, r in rs.items():
         if r["source"]["kind"] == "existing_instruction" and r["status"] in rules.LIVE and rid not in seen:

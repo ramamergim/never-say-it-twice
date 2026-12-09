@@ -22,6 +22,7 @@ _KIND_LABEL = {
     "accepted_proposal": "developer, accepted a proposal",
     "verified_outcome": "observed: a command failed, then this worked",
     "inferred": "inferred from the session",
+    "existing_instruction": "developer, written in the project's instructions",
 }
 
 
@@ -62,14 +63,15 @@ def render_rule(rule):
 
 
 def _live(state):
-    """Projectable rules: active or stale, not imported, de-duplicated by instruction text."""
+    """Projectable rules: active or stale, not imported, de-duplicated by instruction text within one scope."""
     seen, out = set(), []
     for r in sorted(state.get("rules", {}).values(), key=lambda r: (r.get("source", {}).get("at", ""), r["id"])):
         if r.get("status") not in ("active", "stale"):
             continue
         if r.get("source", {}).get("kind") == "existing_instruction":
             continue
-        key = " ".join(r["instruction"].lower().split())
+        # same text under different scopes is different knowledge: keep one per (text, scope)
+        key = (" ".join(r["instruction"].lower().split()), tuple(sorted(r.get("scope", {}).get("paths") or [])))
         if key in seen:
             continue
         seen.add(key)

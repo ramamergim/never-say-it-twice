@@ -9,6 +9,7 @@ Command matching works on parsed shell segments, never on substrings:
 """
 import fnmatch
 import os
+import posixpath
 import re
 import shlex
 
@@ -129,6 +130,41 @@ def command_matches(config, cmd):
     return False
 
 
+_DIR_FLAGS = ("-C", "--prefix", "--cwd", "--dir", "--directory", "--manifest-path", "--project")
+
+
+def command_places(cmd, cwd_rel, root, exe=None):
+    """Project-relative places where the command's `exe` runs (every simple command if exe is None): the
+    directory it runs in (the hook's cwd, followed through `cd`), directory flags (`make -C x`, `npm --prefix x`)
+    and its path-like arguments."""
+    cur = cwd_rel or ""
+    places = []
+    for e, args in simple_commands(cmd):
+        if e == "cd":
+            tgt = args[0] if args else ""
+            joined = os.path.relpath(os.path.realpath(tgt), os.path.realpath(root)) if os.path.isabs(tgt) \
+                else posixpath.normpath(posixpath.join(cur or ".", tgt or "."))
+            cur = conditions.norm_path(joined) or ""
+            continue
+        if exe is not None and e != exe:
+            continue
+        places.append(cur)
+        for i, a in enumerate(args):
+            v = None
+            if a in _DIR_FLAGS and i + 1 < len(args):
+                v = args[i + 1]
+            elif "=" in a and a.split("=", 1)[0] in _DIR_FLAGS:
+                v = a.split("=", 1)[1]
+            elif "/" in a and not a.startswith("-"):
+                v = a
+            if v:
+                rel = rel_path(root, v) if os.path.isabs(v) else \
+                    conditions.norm_path(posixpath.normpath(posixpath.join(cur or ".", v)))
+                if rel:
+                    places.append(rel)
+    return places
+
+
 def rel_path(root, path):
     """Project-relative posix path, or None if outside the project."""
     if not path:
@@ -190,8 +226,11 @@ def generated_tests(guard):
     return [inside], ["zz_unrelated_dir/file.txt"]
 
 
-def self_test(guard):
-    """Run generated + supplied examples. Returns a list of failures (empty = guard is sound)."""
+def self_test(guard, in_scope=None):
+    """Run generated + supplied examples. Returns a list of failures (empty = guard is sound).
+
+    in_scope(example) -> bool, for a folder-scoped rule: an allow example that runs outside the scope counts as
+    allowed (the hook only applies the guard inside it). Block examples describe the command's shape."""
     live = dict(guard, mode="enforce")
     block, allow = generated_tests(guard)
     block += guard.get("tests", {}).get("block", [])
@@ -203,6 +242,8 @@ def self_test(guard):
             fails.append("should block: " + ex)
     for ex in allow:
         hit = matches(live, cmd=ex) if guard["type"] == "command" else matches(live, rel=ex)
+        if hit and in_scope is not None and guard["type"] == "command" and not in_scope(ex):
+            hit = False
         if hit:
             fails.append("should allow: " + ex)
     return fails

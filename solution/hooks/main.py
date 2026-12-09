@@ -6,6 +6,7 @@ Never breaks Claude Code: any internal error allows the action and is logged (sa
 """
 import json
 import os
+import posixpath
 import re
 import subprocess
 import sys
@@ -91,6 +92,11 @@ def paths_in(text, root):
         rel = guards.rel_path(root, m.strip("'\"`.,;:()"))
         if rel and rel not in out:
             out.append(rel)
+    # a bare top-level folder name ("release the frontend") also names a place
+    for w in re.findall(r"[A-Za-z0-9_][A-Za-z0-9_.-]*", text or ""):
+        w = w.rstrip(".-")
+        if w and w not in out and not w.startswith(".") and os.path.isdir(os.path.join(root, w)):
+            out.append(w)
     return out[:30]
 
 
@@ -142,17 +148,22 @@ def on_user_prompt(data, store):
 
 
 def _expired(store, rule, sid):
-    """Re-check the rule's end condition (once per session per rule). Retires it if met."""
-    exp = (rule.get("expires_when") or {}).get("condition")
-    if not exp:
+    """Re-check the rule's end condition now (no per-session cache: a tag can appear mid-session).
+
+    True only if the rule really was retired by that check; a stale mark or a repair is not an expiry."""
+    if not (rule.get("expires_when") or {}).get("condition"):
         return False
-    path, cache = session_cache(store, sid)
-    checked = cache.setdefault("expiry_checked", [])
-    if rule["id"] in checked:
-        return False
-    checked.append(rule["id"])
-    save_cache(path, cache)
-    return bool(revalidate.check(store, store.load_state(), rule_ids=[rule["id"]], session=sid))
+    revalidate.check(store, store.load_state(), rule_ids=[rule["id"]], session=sid)
+    now = store.load_state().get("rules", {}).get(rule["id"]) or {}
+    return now.get("status") == "retired"
+
+
+def command_in_scope(rule, cmd, cwd_rel, root):
+    """A command guard of a scoped rule applies only when the guarded command runs inside that scope."""
+    if not (rule.get("scope") or {}).get("paths"):
+        return True
+    exe = ((rule.get("guard") or {}).get("config") or {}).get("executable")
+    return any(rules.scope_matches(rule, p) for p in guards.command_places(cmd, cwd_rel, root, exe) if p)
 
 
 def _violation(store, rule, sid, action, event):
@@ -189,13 +200,17 @@ def on_pre_tool(data, store):
     context = []
     if tool == "Bash":
         cmd = ti.get("command") or ""
+        cwd_rel = guards.rel_path(store.root, data.get("cwd") or store.root)
+        cwd_rel = "" if not cwd_rel or cwd_rel == "." or cwd_rel.startswith("..") else cwd_rel
         for r in active:
-            if r["guard"]["type"] == "command" and guards.matches(r["guard"], cmd=cmd):
+            if r["guard"]["type"] == "command" and guards.matches(r["guard"], cmd=cmd) \
+                    and command_in_scope(r, cmd, cwd_rel, store.root):
                 deny, ctx = _violation(store, r, sid, "`%s`" % cmd.strip()[:200], "Bash")
                 if deny:
                     return emit("PreToolUse", deny=deny)
                 context.append(ctx)
-        scoped = scoped_for_paths(store, state, sid, paths_in(cmd, store.root))
+        scoped = scoped_for_paths(store, state, sid, paths_in(cmd, store.root)
+                                  + [p for p in guards.command_places(cmd, cwd_rel, store.root) if p])
         context += [project.render_rule(r) for r in scoped]
     elif tool in EDIT_TOOLS:
         rel = guards.rel_path(store.root, ti.get("file_path") or ti.get("notebook_path") or "")

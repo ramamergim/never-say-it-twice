@@ -71,41 +71,92 @@ def _high_entropy(tok):
 # this process's environment. Plain passwords match no pattern, so they are redacted by value. Kept in
 # memory only, never written anywhere.
 _KNOWN = set()
-_SECRET_NAME = re.compile(r"(?i)(key|token|secret|passw|pwd|credential|auth|private|dsn|database_url|cookie|session)")
+_SECRET_NAME = re.compile(r"(?i)(key|token|secret|passw|pass(?![a-z])|pwd|credential|auth|private|dsn|database_url|cookie|session)")
 
 
-def _consider(name, value):
-    value = (value or "").strip().strip("'\"")
-    if len(value) < 6 or value.lower() in ("true", "false", "null", "none", "changeme"):
+_SKIP_DIRS = {".git", "node_modules", ".venv", "venv", "__pycache__", "dist", "build", ".projectdna", "vendor"}
+_SAFE_VALUE = re.compile(r"^(?:\d+(?:\.\d+)*|[a-z]+(?:[-_][a-z]+)*|https?://[^@\s]+)$")
+
+
+def _consider(name, value, from_env_file=False):
+    value = (value or "").strip().strip("'\"").strip()
+    if not value or value.lower() in ("true", "false", "null", "none", "changeme", "yes", "no"):
         return
-    if _SECRET_NAME.search(name or "") or (len(value) >= 16 and _high_entropy(value)):
+    secret_name = bool(_SECRET_NAME.search(name or ""))
+    if secret_name and len(value) >= 4:  # short passwords too: matched on word boundaries in redact()
         _KNOWN.add(value)
+    elif len(value) >= 16 and _high_entropy(value):
+        _KNOWN.add(value)
+    elif from_env_file and len(value) >= 8 and not _SAFE_VALUE.match(value):
+        # a .env value under an unexpected name (DB_PASS2, STRIPE_LIVE, ...): anything that is not a plain
+        # word, number or credential-free URL is treated as a secret. Over-redacting is fine.
+        _KNOWN.add(value)
+    if "\n" in value:  # multi-line credential: also every substantial line on its own
+        for part in value.splitlines():
+            if len(part.strip()) >= 8:
+                _KNOWN.add(part.strip())
+
+
+def env_files(root, max_depth=4):
+    """.env files anywhere in the project (not examples/templates), skipping dependency and VCS folders."""
+    out = []
+    root = os.path.abspath(root)
+    for d, dirs, files in os.walk(root):
+        depth = d[len(root):].count(os.sep)
+        dirs[:] = [x for x in dirs if x not in _SKIP_DIRS and depth < max_depth]
+        for n in files:
+            if n.startswith(".env") and not n.endswith((".example", ".sample", ".template", ".dist")):
+                out.append(os.path.join(d, n))
+        if len(out) > 50:
+            break
+    return out
+
+
+def parse_env(text):
+    """[(name, value)] from .env text, with quoted values that span several lines."""
+    out, lines, i = [], text.splitlines(), 0
+    while i < len(lines):
+        line = lines[i].strip()
+        i += 1
+        if line.startswith("export "):
+            line = line[7:]
+        if "=" not in line or line.startswith("#"):
+            continue
+        k, v = line.split("=", 1)
+        v = v.strip()
+        if v[:1] in ("'", '"') and (len(v) == 1 or not v.endswith(v[0])):
+            q, parts = v[0], [v[1:]]
+            while i < len(lines):
+                parts.append(lines[i])
+                i += 1
+                if lines[i - 1].rstrip().endswith(q):
+                    parts[-1] = lines[i - 1].rstrip()[:-1]
+                    break
+            v = "\n".join(parts)
+        else:
+            v = v.split(" #")[0]
+        out.append((k.strip(), v))
+    return out
 
 
 def load_known(root=None, environ=None):
-    """Collect known secret values from root/.env* files (not .example/.sample/.template) and the environment."""
+    """Collect known secret values from the project's .env files (any depth, not examples) and the environment."""
     for k, v in (environ if environ is not None else os.environ).items():
         _consider(k, v)
     if not root:
         return
     try:
-        names = [n for n in os.listdir(root) if n.startswith(".env")
-                 and not n.endswith((".example", ".sample", ".template", ".dist"))]
+        paths = env_files(root)
     except OSError:
         return
-    for n in names:
+    for path in paths:
         try:
-            with open(os.path.join(root, n), errors="replace") as f:
-                lines = f.read(200000).splitlines()
+            with open(path, errors="replace") as f:
+                text = f.read(200000)
         except OSError:
             continue
-        for line in lines:
-            line = line.strip()
-            if line.startswith("export "):
-                line = line[7:]
-            if "=" in line and not line.startswith("#"):
-                k, v = line.split("=", 1)
-                _consider(k.strip(), v.split(" #")[0])
+        for k, v in parse_env(text):
+            _consider(k, v, from_env_file=True)
 
 
 def redact(text):
@@ -115,7 +166,10 @@ def redact(text):
     out = text
     for v in sorted(_KNOWN, key=len, reverse=True):
         if v in out:
-            out = out.replace(v, MARK)
+            if len(v) < 8:  # short value: only as a whole token, so ordinary words are not cut up
+                out = re.sub(r"(?<![A-Za-z0-9])%s(?![A-Za-z0-9])" % re.escape(v), MARK, out)
+            else:
+                out = out.replace(v, MARK)
     for rx in _WHOLE_RE:
         out = rx.sub(MARK, out)
     for rx in _KEEP_RE:

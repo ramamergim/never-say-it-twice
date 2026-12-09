@@ -295,7 +295,10 @@ def apply(store, state, result, session="", author="", at=None, said=""):
         rule["evidence"] = [a for a in rule["evidence"] if conditions.evaluate(a, store.root) is not False]
         g = _guard_from(cand)
         if g:
-            fails = guards.self_test(g)
+            exe = (g.get("config") or {}).get("executable")
+            in_scope = (lambda ex, r=rule, e=exe: any(rules.scope_matches(r, p) for p in
+                        guards.command_places(ex, "", store.root, e) if p)) if rule["scope"]["paths"] else None
+            fails = guards.self_test(g, in_scope)
             if fails:
                 notes.append("Guard not installed (failed its own tests: %s)" % "; ".join(fails[:2]))
                 g = None
