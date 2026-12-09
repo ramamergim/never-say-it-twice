@@ -5,7 +5,7 @@
   },
   "plugins": [
     {
-      "name": "never-say-it-twice",
+      "name": "projectdna",
       "source": "./solution",
       "description": "ProjectDNA: learns project decisions while you work, keeps them where they apply, retires them when they stop being true, and blocks rules that keep getting broken."
     }

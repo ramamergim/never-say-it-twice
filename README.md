@@ -5,21 +5,21 @@ the lockfile is pnpm-lock.yaml"), ProjectDNA records **what** was agreed, **why*
 writes the rule where Claude will read it next session, ends it when its condition is met, and repairs or flags it
 when the code moves. If the rule keeps getting broken, it stops the action instead of repeating the reminder.
 
-Plugin name: `never-say-it-twice`. Code: `solution/`. Plain Python 3.9+ with only the standard library, no dependencies.
+Plugin name: `projectdna` (marketplace `never-say-it-twice`). Code: `solution/`. Plain Python 3.9+ with only the standard library, no dependencies.
 
 ## Install
 
 In a terminal, from the project you want it in:
 
 ```
-claude plugin install never-say-it-twice --marketplace ramamergim/never-say-it-twice --scope project
+claude plugin install projectdna --marketplace ramamergim/never-say-it-twice --scope project
 ```
 
 Or inside Claude Code:
 
 ```
 /plugin marketplace add ramamergim/never-say-it-twice
-/plugin install never-say-it-twice@never-say-it-twice
+/plugin install projectdna@never-say-it-twice
 ```
 
 Then start `claude` in the project. It needs no setup: it starts learning from the first prompt.
@@ -29,7 +29,7 @@ Then start `claude` in the project. It needs no setup: it starts learning from t
 - **Remove it:**
 
   ```
-  claude plugin uninstall never-say-it-twice@never-say-it-twice --scope project
+  claude plugin uninstall projectdna@never-say-it-twice --scope project
   claude plugin marketplace remove never-say-it-twice
   ```
 
@@ -64,6 +64,18 @@ All inside the project you use it in:
 | `.projectdna/errors.log` | Sanitized tracebacks if the plugin hits a bug. The plugin never breaks your session: on any internal error the action is allowed. | no (git-ignored) |
 
 `.projectdna/.gitignore` is created for the git-ignored entries. Nothing is written outside the project.
+
+## Commands (read-only)
+
+- `/projectdna:history <rule id, or words from the rule>` shows a rule's text, reason, scope, end condition, guard
+  and counters, then every event in its life. That covers where it came from (who, when, said or observed or
+  written), reminders, escalation, blocks, repairs with the old text, stale flags, and supersession, including a
+  removed hand-written line.
+- `/projectdna:health` gives an overview: learned rules by status, imported lines, guards enforcing or advisory,
+  reminder, block and correction totals, stale rules with reasons, conflicts with written lines, inferred rules
+  nobody confirmed, end conditions, queued prompts, and logged errors.
+
+Both only read `.projectdna/`; they never write anything.
 
 ## Secrets
 
@@ -108,6 +120,8 @@ claude -p --model sonnet --setting-sources "" --tools "" --strict-mcp-config --d
 solution/
   hooks/hooks.json        SessionStart, UserPromptSubmit, PreToolUse, PostToolUse, PostToolUseFailure
   hooks/main.py           dispatcher: one python3 process per hook event
+  hooks/cli.py            read-only history / health views
+  commands/               /projectdna:history and /projectdna:health
   projectdna/sanitize.py  redaction (patterns, entropy, known .env values)
   projectdna/learn.py     the claude -p extraction call and applying its result
   projectdna/rules.py     rule records, validation, event reducer, path repair
@@ -170,7 +184,6 @@ harness/run.py            behavioral scenarios through ./try-plugin (real Claude
 ## Roadmap
 
 These are not features yet:
-- `/projectdna:history` and `/projectdna:health` commands.
 - Observing InstructionsLoaded.
 - A delivery ladder from usage counters.
 - An offline replay harness to keep only instructions that change outcomes.

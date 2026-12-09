@@ -1,7 +1,9 @@
 {
-  "name": "never-say-it-twice",
+  "name": "projectdna",
   "version": "0.1.0",
   "description": "ProjectDNA: learns project decisions while you work, keeps them where they apply, retires them when they stop being true, and blocks rules that keep getting broken.",
-  "author": { "name": "Mergim Rama" },
+  "author": {
+    "name": "Mergim Rama"
+  },
   "license": "MIT"
 }
