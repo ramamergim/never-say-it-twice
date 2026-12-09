@@ -196,7 +196,7 @@ Every step is a fresh real Claude Code session through `./try-plugin`. The repor
 | failure_learning | 8/8 | session 1: 5 commands incl. a failing `make check`; session 2: `APP_ENV=test make check`, first try |
 | existing_import | 7/7 | "we switched to pnpm" removes the hand-written npm line; restating a written line adds nothing |
 | long_run | 16/16 | 10 sessions: final CLAUDE.md short, no duplicates, no contradictions. (The previous full run had 14/16: Claude ran `make check; ls tests`, and the `;` hid the failure; see Limitations.) |
-| **Total** | **117/118** | |
+| **Total** | **118/119** | |
 
 **No-plugin controls.** The same prompt on a fresh copy of the fixture without the plugin:
 
