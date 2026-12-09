@@ -33,9 +33,13 @@ Then start `claude` in the project. It needs no setup: it starts learning from t
   claude plugin marketplace remove projectdna
   ```
 
-The terminal command was verified on 2026-12-09. Run in a fresh temp project, it installed the plugin from this
-GitHub repo. A session there then learned a decision into `CLAUDE.md`, reminded on the first violation and blocked
-the second.
+The terminal command was verified on 2026-12-09:
+- `GIT_TERMINAL_PROMPT=0 git clone https://github.com/ramamergim/project-dna.git` works anonymously, with no
+  credentials.
+- On a fresh temp project, the install command above added marketplace `projectdna` and installed
+  `projectdna@projectdna`.
+- A session there learned a decision into `CLAUDE.md`, reminded on the first `make deploy` and blocked the second.
+- `/projectdna:health` listed the rule as enforcing.
 
 ## What it does (the six jobs)
 
