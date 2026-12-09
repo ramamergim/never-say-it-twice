@@ -5,21 +5,21 @@ the lockfile is pnpm-lock.yaml"), ProjectDNA records **what** was agreed, **why*
 writes the rule where Claude will read it next session, ends it when its condition is met, and repairs or flags it
 when the code moves. If the rule keeps getting broken, it stops the action instead of repeating the reminder.
 
-Plugin name: `projectdna` (marketplace `never-say-it-twice`). Code: `solution/`. Plain Python 3.9+ with only the standard library, no dependencies.
+Plugin name: `projectdna` (marketplace `projectdna`, repo `ramamergim/project-dna`). Code: `solution/`. Plain Python 3.9+ with only the standard library, no dependencies.
 
 ## Install
 
 In a terminal, from the project you want it in:
 
 ```
-claude plugin install projectdna --marketplace ramamergim/never-say-it-twice --scope project
+claude plugin install projectdna --marketplace ramamergim/project-dna --scope project
 ```
 
 Or inside Claude Code:
 
 ```
-/plugin marketplace add ramamergim/never-say-it-twice
-/plugin install projectdna@never-say-it-twice
+/plugin marketplace add ramamergim/project-dna
+/plugin install projectdna@projectdna
 ```
 
 Then start `claude` in the project. It needs no setup: it starts learning from the first prompt.
@@ -29,8 +29,8 @@ Then start `claude` in the project. It needs no setup: it starts learning from t
 - **Remove it:**
 
   ```
-  claude plugin uninstall projectdna@never-say-it-twice --scope project
-  claude plugin marketplace remove never-say-it-twice
+  claude plugin uninstall projectdna@projectdna --scope project
+  claude plugin marketplace remove projectdna
   ```
 
 The terminal command was verified on 2026-12-09. Run in a fresh temp project, it installed the plugin from this

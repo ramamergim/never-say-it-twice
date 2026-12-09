@@ -1,5 +1,6 @@
 {
-  "name": "never-say-it-twice",
+  "name": "projectdna",
+  "description": "ProjectDNA: a project memory plugin for Claude Code.",
   "owner": {
     "name": "Mergim Rama"
   },
