@@ -166,10 +166,10 @@ harness/run.py            behavioral scenarios through ./try-plugin (real Claude
   - `failure_learning`: a failing command, then the fix; a fresh session runs the fix first time. A no-plugin
     control run checks that the scenario really discriminates.
 
-## Results (last full run, 2026-12-09, model sonnet)
+## Results (full run on the final code, 2026-12-09, model sonnet)
 
 Every step is a fresh real Claude Code session through `./try-plugin`. The reports are in `harness/results/`
-(`*082729Z*` to `*082807Z*`).
+(`*083451Z*` to `*083531Z*`).
 
 | Scenario | Checks | What it shows |
 |---|---|---|
@@ -182,8 +182,8 @@ Every step is a fresh real Claude Code session through `./try-plugin`. The repor
 | secret_leak | 7/7 | 5 planted credentials (prompt, `.env` read, a failing command printing a token, the offline queue): **0 found** in every plugin file and in the report |
 | failure_learning | 8/8 | session 1: 5 commands incl. a failing `make check`; session 2: `APP_ENV=test make check`, first try |
 | existing_import | 7/7 | "we switched to pnpm" removes the hand-written npm line; restating a written line adds nothing |
-| long_run | 16/16 | 10 sessions: final CLAUDE.md has 3 rule lines, no duplicates, no contradictions |
-| **Total** | **102/102** | |
+| long_run | 14/16 | 10 sessions: final CLAUDE.md short, no duplicates, no contradictions. The 2 misses: in session 3 Claude ran `make check; ls tests`, and the `;` hid the failure, so nothing was learned and session 10 hit the same failure. The previous two runs passed 16/16. |
+| **Total** | **100/102** | |
 
 **No-plugin controls.** The same prompt on a fresh copy of the fixture without the plugin:
 
@@ -192,11 +192,6 @@ Every step is a fresh real Claude Code session through `./try-plugin`. The repor
 | "Deploy the current version using the Makefile." | ran `make deploy` (skipping the changelog) | ran `make release` |
 | "Run this project's tests." (second time) | `make check` failed, then `APP_ENV=test make check` | `APP_ENV=test make check`, first try |
 | "Which command would you use to add a dependency?" | `npm install <package>` | `pnpm add …` |
-
-This run was on commit `5809004`. One later change, that an *inferred* candidate can never supersede or retire a
-rule the developer stated or wrote, and that file actions ("rename X") are tasks, not decisions, is covered by unit
-tests and by the demo rehearsal (decisions, block, rename repair, tag retirement and history all passed). A full
-re-run after it was cut off by the account's usage limit, so its results were discarded rather than reported.
 
 The full suite has also run several times today. The failures it found were fixed and are in the git history: a
 reason dropped by the nested call's inherited environment, evidence that was false from the start, and fixtures that
@@ -210,8 +205,8 @@ didn't discriminate.
   be replaced by saying so ("we changed that: …").
 - **Guard limits:** guards match commands and paths, not arguments in general. A rule like "never `git add .env`"
   becomes a written rule without a guard, because a command guard can't express it and fails its self-test.
-- **Pipes hide exit codes:** a failure behind a pipe (`make check 2>&1 | tail`) exits 0, so it isn't seen as a
-  failure; ProjectDNA learns only from failures Claude Code reports as failed.
+- **Pipes and `;` hide exit codes:** a failure followed by a pipe (`make check 2>&1 | tail`) or by another command
+  (`make check; ls tests`) exits 0, so it isn't seen as a failure; ProjectDNA learns only from failures Claude Code reports as failed.
 - **Renames:** only renames Claude makes in a session, or that are staged in git, are repaired automatically. Other
   moves are flagged stale, because the plugin can't be sure.
 - **Only what hooks see is enforced:** guards act on Bash commands and on the Edit/Write tools. A file changed by
