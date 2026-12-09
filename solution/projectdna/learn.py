@@ -69,6 +69,9 @@ return {"candidates": []}.
 A durable decision is a convention, constraint, preference or project fact meant to hold beyond the current task:
 "use pnpm, not npm", "don't touch src/legacy until v2.4 is tagged", "tests run with make test". NOT durable: a
 one-off task ("fix this bug", "run make deploy now"), a question, small talk, an instruction for this reply only.
+A one-off action on files ("rename scripts/test.sh to scripts/run.sh", "move X to Y", "delete Z") is a task, not a
+decision: return no candidate for it, and never supersede or retire a rule because a task touches a file the rule
+mentions (rule paths are updated automatically when files move).
 
 Ops:
 - add: a new decision. instruction = one short imperative sentence a future assistant can follow. It states the
@@ -252,6 +255,9 @@ def apply(store, state, result, session="", author="", at=None, said=""):
                 else:
                     notes.append("Rule repeated by the developer (correction recorded): %s" % target["instruction"])
             continue
+        if op == "retire" and target and cand.get("author_kind") not in ("explicit_user", "accepted_proposal") \
+                and target["source"]["kind"] in ("explicit_user", "accepted_proposal", "existing_instruction"):
+            continue  # only the developer ends what the developer said or wrote
         if op == "retire" and target:
             if target["source"]["kind"] == "existing_instruction":
                 removed = existing.remove_line(store.root, target)
@@ -272,6 +278,9 @@ def apply(store, state, result, session="", author="", at=None, said=""):
         if op not in ("add", "supersede"):
             continue
         kind = cand.get("author_kind") if cand.get("author_kind") in ("explicit_user", "accepted_proposal") else "inferred"
+        if kind == "inferred" and op == "supersede" and target and \
+                target["source"]["kind"] in ("explicit_user", "accepted_proposal", "existing_instruction"):
+            continue  # a guess never replaces what the developer said or wrote
         d = {"instruction": cand.get("instruction"), "rationale": grounded_reason(cand, said),
              "scope_paths": cand.get("scope_paths") or [], "expires_when": cand.get("expires_when"),
              "evidence": cand.get("evidence") or [],

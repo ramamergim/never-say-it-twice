@@ -95,6 +95,18 @@ class TestApply(unittest.TestCase):
         self.assertEqual(learn.grounded_reason({"rationale": "", "reason_quote": "npm is slow"}, said), "")
         self.assertEqual(learn.grounded_reason({"rationale": "given", "reason_quote": "x"}, said), "given")
 
+    def test_inferred_never_replaces_or_ends_developer_rules(self):
+        with TempProject() as root:
+            st = Store(root)
+            learn.apply(st, st.load_state(), add_cand(guard=None), session="s")
+            rid = list(st.load_state()["rules"])[0]
+            for op in ("supersede", "retire"):
+                learn.apply(st, st.load_state(), {"candidates": [{"op": op, "target_id": rid, "author_kind": "inferred",
+                                                                  "instruction": "Deploy with make ship"}]})
+            rs = st.load_state()["rules"]
+            self.assertEqual(len(rs), 1)
+            self.assertEqual(rs[rid]["status"], "active")
+
     def test_evidence_false_at_creation_is_dropped(self):
         with TempProject() as root:
             open(os.path.join(root, "package.json"), "w").write("{}")

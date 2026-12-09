@@ -87,7 +87,7 @@ class TestImport(unittest.TestCase):
             st = Store(root)
             hook(root, "SessionStart", {"session_id": "s"})
             im = imported(st)
-            learn.apply(st, st.load_state(), {"candidates": [{"op": "retire",
+            learn.apply(st, st.load_state(), {"candidates": [{"op": "retire", "author_kind": "explicit_user",
                         "target_id": im["Deploy with make deploy."]["id"]}]})
             md = open(os.path.join(root, "CLAUDE.md")).read()
             self.assertEqual(md, "# Shop\n\nA small demo service.\n\n## Style\n- Keep functions short and readable.\n")
@@ -95,13 +95,13 @@ class TestImport(unittest.TestCase):
             write(root, "CLAUDE.md", "## Style\n- Keep functions short and readable.\n- Name things clearly please.\n")
             hook(root, "SessionStart", {"session_id": "s2"})
             k = imported(st)["Keep functions short and readable."]
-            learn.apply(st, st.load_state(), {"candidates": [{"op": "retire", "target_id": k["id"]}]})
+            learn.apply(st, st.load_state(), {"candidates": [{"op": "retire", "author_kind": "explicit_user", "target_id": k["id"]}]})
             self.assertEqual(open(os.path.join(root, "CLAUDE.md")).read(), "## Style\n- Name things clearly please.\n")
             # last line under the last heading, followed by our block: heading goes, block stays
             write(root, "CLAUDE.md", "# T\n\n## Notes\n- Name things clearly please.\n\n<!-- projectdna:start -->\nx\n<!-- projectdna:end -->\n")
             hook(root, "SessionStart", {"session_id": "s3"})
             k = imported(st)["Name things clearly please."]
-            learn.apply(st, st.load_state(), {"candidates": [{"op": "retire", "target_id": k["id"]}]})
+            learn.apply(st, st.load_state(), {"candidates": [{"op": "retire", "author_kind": "explicit_user", "target_id": k["id"]}]})
             self.assertEqual(open(os.path.join(root, "CLAUDE.md")).read(), "# T\n")  # empty block not rendered
         lines = ["# T", "", "## Notes", "", "<!-- projectdna:start -->", "x", "<!-- projectdna:end -->"]
         self.assertEqual(existing._drop_empty_heading(lines, 3),
@@ -113,12 +113,12 @@ class TestImport(unittest.TestCase):
             st = Store(root)
             hook(root, "SessionStart", {"session_id": "s"})
             old = imported(st)["Use npm for installing packages."]
-            res = {"candidates": [{"op": "retire", "target_id": old["id"], "rationale": ""}]}
+            res = {"candidates": [{"op": "retire", "author_kind": "explicit_user", "target_id": old["id"], "rationale": ""}]}
             notes = learn.apply(st, st.load_state(), res, session="s")
             self.assertIn("update it there", notes[0])                          # ambiguous: not edited
             self.assertEqual(open(os.path.join(root, "CLAUDE.md")).read().count("Use npm for installing"), 2)
             k = imported(st)["Keep functions short and readable."]
-            notes = learn.apply(st, st.load_state(), {"candidates": [{"op": "retire", "target_id": k["id"]}]})
+            notes = learn.apply(st, st.load_state(), {"candidates": [{"op": "retire", "author_kind": "explicit_user", "target_id": k["id"]}]})
             self.assertIn("Removed from CLAUDE.md", notes[0])
             self.assertNotIn("Keep functions short", open(os.path.join(root, "CLAUDE.md")).read())
 
