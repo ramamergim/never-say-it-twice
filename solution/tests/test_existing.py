@@ -79,6 +79,34 @@ class TestImport(unittest.TestCase):
             self.assertEqual(sum(1 for r in st.load_state()["rules"].values() if r["status"] == "active"
                                  and "npm" in r["instruction"]), 1)
 
+    def test_empty_heading_removed_with_last_line(self):
+        with TempProject() as root:
+            text = ("# Shop\n\nA small demo service.\n\n## How we work\n- Deploy with make deploy.\n\n"
+                    "## Style\n- Keep functions short and readable.\n")
+            write(root, "CLAUDE.md", text)
+            st = Store(root)
+            hook(root, "SessionStart", {"session_id": "s"})
+            im = imported(st)
+            learn.apply(st, st.load_state(), {"candidates": [{"op": "retire",
+                        "target_id": im["Deploy with make deploy."]["id"]}]})
+            md = open(os.path.join(root, "CLAUDE.md")).read()
+            self.assertEqual(md, "# Shop\n\nA small demo service.\n\n## Style\n- Keep functions short and readable.\n")
+            # a heading that keeps other content stays
+            write(root, "CLAUDE.md", "## Style\n- Keep functions short and readable.\n- Name things clearly please.\n")
+            hook(root, "SessionStart", {"session_id": "s2"})
+            k = imported(st)["Keep functions short and readable."]
+            learn.apply(st, st.load_state(), {"candidates": [{"op": "retire", "target_id": k["id"]}]})
+            self.assertEqual(open(os.path.join(root, "CLAUDE.md")).read(), "## Style\n- Name things clearly please.\n")
+            # last line under the last heading, followed by our block: heading goes, block stays
+            write(root, "CLAUDE.md", "# T\n\n## Notes\n- Name things clearly please.\n\n<!-- projectdna:start -->\nx\n<!-- projectdna:end -->\n")
+            hook(root, "SessionStart", {"session_id": "s3"})
+            k = imported(st)["Name things clearly please."]
+            learn.apply(st, st.load_state(), {"candidates": [{"op": "retire", "target_id": k["id"]}]})
+            self.assertEqual(open(os.path.join(root, "CLAUDE.md")).read(), "# T\n")  # empty block not rendered
+        lines = ["# T", "", "## Notes", "", "<!-- projectdna:start -->", "x", "<!-- projectdna:end -->"]
+        self.assertEqual(existing._drop_empty_heading(lines, 3),
+                         ["# T", "", "<!-- projectdna:start -->", "x", "<!-- projectdna:end -->"])
+
     def test_retire_removes_line_and_ambiguous_is_left_alone(self):
         with TempProject() as root:
             write(root, "CLAUDE.md", CLAUDE + "\n- Use npm for installing packages.\n")  # written twice

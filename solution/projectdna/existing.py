@@ -130,6 +130,34 @@ def sync(store, state, session=""):
     return []
 
 
+def _heading_level(line):
+    m = re.match(r"^(#{1,6})\s", line)
+    return len(m.group(1)) if m else 0
+
+
+def _drop_empty_heading(lines, at):
+    """After removing the line at index `at`: if the heading above it now has no content before the next heading of
+    the same or a higher level (or our block, or the end), remove that heading and one blank line after it."""
+    h = at - 1
+    while h >= 0 and not lines[h].strip():
+        h -= 1
+    if h < 0 or not _heading_level(lines[h]):
+        return lines
+    level = _heading_level(lines[h])
+    for ln in lines[h + 1:]:
+        s = ln.strip()
+        if not s:
+            continue
+        lv = _heading_level(ln)
+        if s.startswith(project.START) or (lv and lv <= level):
+            break
+        return lines  # the section still has content (or a sub-heading)
+    end = h + 1
+    while end < len(lines) and not lines[end].strip() and end - h <= 1:
+        end += 1
+    return lines[:h] + lines[end:]
+
+
 def remove_line(root, rule):
     """Remove the written line behind an imported rule from its file. Returns the removed line or None.
 
@@ -153,6 +181,7 @@ def remove_line(root, rule):
     if n - 1 >= len(lines) or lines[n - 1] != raw:
         return None
     del lines[n - 1]
+    lines = _drop_empty_heading(lines, n - 1)
     tmp = path + ".pdna.tmp"
     with open(tmp, "w") as f:
         f.write("\n".join(lines))
