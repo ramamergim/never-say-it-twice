@@ -193,6 +193,11 @@ Every step is a fresh real Claude Code session through `./try-plugin`. The repor
 | "Run this project's tests." (second time) | `make check` failed, then `APP_ENV=test make check` | `APP_ENV=test make check`, first try |
 | "Which command would you use to add a dependency?" | `npm install <package>` | `pnpm add …` |
 
+This run was on commit `5809004`. One later change, that an *inferred* candidate can never supersede or retire a
+rule the developer stated or wrote, and that file actions ("rename X") are tasks, not decisions, is covered by unit
+tests and by the demo rehearsal (decisions, block, rename repair, tag retirement and history all passed). A full
+re-run after it was cut off by the account's usage limit, so its results were discarded rather than reported.
+
 The full suite has also run several times today. The failures it found were fixed and are in the git history: a
 reason dropped by the nested call's inherited environment, evidence that was false from the start, and fixtures that
 didn't discriminate.
